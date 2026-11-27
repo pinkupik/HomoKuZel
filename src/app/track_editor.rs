@@ -7,7 +7,7 @@ use egui::{Align2, Color32, FontId, Pos2, RichText, Stroke, Vec2};
 use super::history::History;
 use super::overlay::WorldView;
 use super::{theme, Action};
-use crate::track::{self, Cone, ConeKind, Point, Pose, TimingLine, TrackLayout};
+use crate::track::{self, Cone, ConeKind, Point, Pose, TimingLine, TrackLayout, BOUNDARY_KINDS};
 
 /// Clicks within this many screen points of a cone or line end hit it.
 const PICK_RADIUS_PX: f32 = 10.0;
@@ -27,11 +27,23 @@ const FINISH_LINE_COLOR: Color32 = Color32::from_rgb(240, 240, 240);
 const LINE_LABEL_OFFSET: Vec2 = Vec2::new(6.0, -6.0);
 const LABEL_FONT_SIZE: f32 = 12.0;
 
+const SELECTION_RING_PX: f32 = 3.0;
+const SELECTION_COLOR: Color32 = Color32::from_rgb(0, 230, 255);
+const RUBBER_BAND_STROKE: Stroke = Stroke { width: 1.0, color: SELECTION_COLOR };
+const RUBBER_BAND_FILL: Color32 = Color32::from_rgba_premultiplied(0, 40, 50, 40);
+const MEASURE_COLOR: Color32 = Color32::from_rgb(255, 255, 120);
+const MEASURE_END_RADIUS_PX: f32 = 3.0;
+const MEASURE_LABEL_OFFSET: Vec2 = Vec2::new(8.0, -8.0);
+const MEASURE_LABEL_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 180);
+const MEASURE_LABEL_PADDING: f32 = 3.0;
+
 const SWATCH_SIZE_PX: f32 = 10.0;
 /// Below this pointer distance from the car (metres) no heading is set.
 const MIN_AIM_DISTANCE_M: f64 = 1e-3;
 const DELETE_KEYS: [egui::Key; 2] = [egui::Key::Delete, egui::Key::Backspace];
 const POSITION_DRAG_SPEED: f64 = 0.05;
+/// Ordering needs at least a triangle to form a loop.
+const MIN_ORDERABLE_CONES: usize = 3;
 const HEADING_DRAG_SPEED_DEG: f64 = 0.5;
 
 fn cone_color(kind: ConeKind) -> Color32 {
@@ -66,6 +78,10 @@ pub enum TrackTool {
     Car,
     /// Drag from one end of the line to the other (ends snap to cones).
     Line(TimingLine),
+    /// Click or drag a box to select cones; drag a selected cone to move them.
+    Select,
+    /// Drag to measure a distance (ends snap to cones).
+    Measure,
 }
 
 impl TrackTool {
@@ -74,6 +90,8 @@ impl TrackTool {
             Self::Cone(kind) => format!("{} cone", kind.label()),
             Self::Car => "Car start".to_string(),
             Self::Line(which) => format!("{} line", which.label()),
+            Self::Select => "Select".to_string(),
+            Self::Measure => "Measure".to_string(),
         }
     }
 
@@ -84,10 +102,14 @@ impl TrackTool {
             }
             Self::Car => "Press: car position · Drag: heading",
             Self::Line(_) => "Drag from one end to the other (ends snap to cones)",
+            Self::Select => "Click / drag a box: select (Shift adds) · Drag a selected cone: move all · Del: delete",
+            Self::Measure => "Drag to measure (ends snap to cones) · Click: clear",
         }
     }
 
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
+        Self::Select,
+        Self::Measure,
         Self::Cone(ConeKind::Yellow),
         Self::Cone(ConeKind::Blue),
         Self::Cone(ConeKind::Orange),
@@ -107,6 +129,18 @@ enum Gesture {
         grab_offset: Point,
     },
     AimCar,
+    /// Rubber-band selection from `from`; `additive` keeps the old selection.
+    SelectBox {
+        from: Point,
+        additive: bool,
+    },
+    /// Moving the selection; `last` is the previous pointer position.
+    MoveSelection {
+        last: Point,
+    },
+    Measure {
+        from: Point,
+    },
     DrawLine {
         which: TimingLine,
         from: Point,
@@ -120,6 +154,13 @@ pub struct TrackEditor {
     history: History<TrackLayout>,
     pub tool: TrackTool,
     gesture: Option<Gesture>,
+    /// Selected cone indices, sorted. Cleared whenever cones are removed or
+    /// reordered, so they never point at the wrong cones.
+    selection: Vec<usize>,
+    /// Current selection rectangle while dragging one.
+    rubber_band: Option<[Point; 2]>,
+    /// Last measured segment (not part of the track).
+    measurement: Option<[Point; 2]>,
     /// Export coordinates in the car's frame (car at the origin, heading 0).
     pub export_relative_to_car: bool,
 }
@@ -131,6 +172,9 @@ impl Default for TrackEditor {
             history: History::new(TrackLayout::default()),
             tool: TrackTool::Cone(ConeKind::Yellow),
             gesture: None,
+            selection: Vec::new(),
+            rubber_band: None,
+            measurement: None,
             export_relative_to_car: false,
         }
     }
@@ -144,14 +188,28 @@ impl TrackEditor {
     /// Removes everything placed, as one undoable step.
     pub fn clear(&mut self) {
         self.layout = TrackLayout::default();
-        self.gesture = None;
+        self.forget_indices();
     }
 
     /// Replaces the layout (load/import), forgetting undo history.
     pub fn set_layout(&mut self, layout: TrackLayout) {
         self.history.reset(layout.clone());
         self.layout = layout;
+        self.forget_indices();
+    }
+
+    /// Puts each boundary's cones in driving order (one undoable step).
+    pub fn order_boundaries(&mut self) {
+        self.layout.order_boundaries();
+        self.forget_indices();
+    }
+
+    /// Drops everything holding cone indices (selection, gestures); call
+    /// after any change that removes or reorders cones.
+    fn forget_indices(&mut self) {
         self.gesture = None;
+        self.selection.clear();
+        self.rubber_band = None;
     }
 
     pub fn observe_edits(&mut self, editing: bool) {
@@ -171,7 +229,7 @@ impl TrackEditor {
     fn restore(&mut self, restored: Option<TrackLayout>) -> bool {
         let Some(layout) = restored else { return false };
         self.layout = layout;
-        self.gesture = None;
+        self.forget_indices();
         true
     }
 
@@ -217,22 +275,19 @@ impl TrackEditor {
             }
         }
         if response.drag_stopped() {
-            self.gesture = None;
+            self.finish_gesture();
         }
 
-        if let Some(pos) = response.hover_pos() {
-            let delete_pressed = !response.ctx.text_edit_focused()
-                && response.ctx.input(|i| DELETE_KEYS.iter().any(|&key| i.key_pressed(key)));
-            if delete_pressed {
-                if let Some(i) = self.cone_at(view, pos) {
-                    self.remove_cone(i);
-                }
-            }
+        let delete_pressed = !response.ctx.text_edit_focused()
+            && response.ctx.input(|i| DELETE_KEYS.iter().any(|&key| i.key_pressed(key)));
+        if delete_pressed {
+            self.delete_targeted(view);
         }
 
         let Some(pos) = pointer else { return };
         if response.clicked() {
-            self.click(view, pos);
+            let additive = response.ctx.input(|i| i.modifiers.shift);
+            self.click(view, pos, additive);
         }
         if response.secondary_clicked() {
             if let Some(i) = self.cone_at(view, pos) {
@@ -241,10 +296,44 @@ impl TrackEditor {
         }
     }
 
-    /// Removes a cone and cancels any gesture, whose stored index could now
-    /// point at a different cone.
+    /// Removes a cone and drops every stored index, which could now point
+    /// at a different cone.
     fn remove_cone(&mut self, index: usize) {
         self.layout.cones.remove(index);
+        self.forget_indices();
+    }
+
+    /// Delete key: the selection if there is one (while the map is hovered),
+    /// otherwise the hovered cone.
+    fn delete_targeted(&mut self, view: &WorldView<'_>) {
+        let Some(pos) = view.frame.response.hover_pos() else { return };
+        if self.selection.is_empty() {
+            if let Some(i) = self.cone_at(view, pos) {
+                self.remove_cone(i);
+            }
+        } else {
+            self.delete_selection();
+        }
+    }
+
+    fn delete_selection(&mut self) {
+        let selected = std::mem::take(&mut self.selection);
+        self.layout.remove_cones(&selected);
+        self.forget_indices();
+    }
+
+    fn finish_gesture(&mut self) {
+        if let Some(Gesture::SelectBox { additive, .. }) = self.gesture {
+            if let Some([a, b]) = self.rubber_band.take() {
+                let boxed = self.layout.cones_in_box(a, b);
+                if !additive {
+                    self.selection.clear();
+                }
+                self.selection.extend(boxed);
+                self.selection.sort_unstable();
+                self.selection.dedup();
+            }
+        }
         self.gesture = None;
     }
 
@@ -260,6 +349,23 @@ impl TrackEditor {
                 Some(Gesture::AimCar)
             }
             TrackTool::Line(which) => Some(Gesture::DrawLine { which, from: self.snapped(view, origin) }),
+            TrackTool::Select => {
+                let grabbed = world(view, origin);
+                match self.cone_at(view, origin) {
+                    Some(i) => {
+                        if !self.selection.contains(&i) {
+                            self.selection = vec![i];
+                        }
+                        Some(Gesture::MoveSelection { last: grabbed })
+                    }
+                    None => {
+                        let additive = view.frame.response.ctx.input(|i| i.modifiers.shift);
+                        self.rubber_band = Some([grabbed, grabbed]);
+                        Some(Gesture::SelectBox { from: grabbed, additive })
+                    }
+                }
+            }
+            TrackTool::Measure => Some(Gesture::Measure { from: self.snapped(view, origin) }),
         }
     }
 
@@ -286,12 +392,19 @@ impl TrackEditor {
                     *self.layout.line_mut(which) = Some([from, to]);
                 }
             }
+            Gesture::SelectBox { from, .. } => self.rubber_band = Some([from, world(view, pos)]),
+            Gesture::MoveSelection { last } => {
+                let now = world(view, pos);
+                self.layout.translate_cones(&self.selection, [now[0] - last[0], now[1] - last[1]]);
+                self.gesture = Some(Gesture::MoveSelection { last: now });
+            }
+            Gesture::Measure { from } => self.measurement = Some([from, self.snapped(view, pos)]),
         }
     }
 
     /// A click on empty ground places a cone; a click on an existing cone
     /// gives it the tool's kind (fixing a mis-coloured cone in place).
-    fn click(&mut self, view: &WorldView<'_>, pos: Pos2) {
+    fn click(&mut self, view: &WorldView<'_>, pos: Pos2, additive: bool) {
         match self.tool {
             TrackTool::Cone(kind) => match self.cone_at(view, pos) {
                 Some(i) => self.layout.cones[i].kind = kind,
@@ -299,6 +412,24 @@ impl TrackEditor {
             },
             TrackTool::Car => self.place_car(world(view, pos)),
             TrackTool::Line(_) => {}
+            TrackTool::Select => self.click_select(self.cone_at(view, pos), additive),
+            TrackTool::Measure => self.measurement = None,
+        }
+    }
+
+    /// Click selects one cone (Shift toggles it); clicking empty ground
+    /// clears the selection (unless Shift is held).
+    fn click_select(&mut self, hit: Option<usize>, additive: bool) {
+        match (hit, additive) {
+            (Some(i), true) => match self.selection.binary_search(&i) {
+                Ok(at) => {
+                    self.selection.remove(at);
+                }
+                Err(at) => self.selection.insert(at, i),
+            },
+            (Some(i), false) => self.selection = vec![i],
+            (None, false) => self.selection.clear(),
+            (None, true) => {}
         }
     }
 
@@ -336,10 +467,20 @@ impl TrackEditor {
         for (i, cone) in self.layout.cones.iter().enumerate() {
             let center = screen(cone.position);
             let radius = cone_radius(cone.kind);
-            if hovered == Some(i) {
+            if self.selection.binary_search(&i).is_ok() {
+                painter.circle_filled(center, radius + SELECTION_RING_PX, SELECTION_COLOR);
+            } else if hovered == Some(i) {
                 painter.circle_filled(center, radius + HOVER_RING_PX, HOVER_COLOR);
             }
             painter.circle(center, radius, cone_color(cone.kind), CONE_OUTLINE);
+        }
+
+        if let Some([a, b]) = self.rubber_band {
+            let rect = egui::Rect::from_two_pos(screen(a), screen(b));
+            painter.rect(rect, 0.0, RUBBER_BAND_FILL, RUBBER_BAND_STROKE, egui::StrokeKind::Inside);
+        }
+        if let Some([a, b]) = self.measurement {
+            draw_measurement(&painter, screen(a), screen(b), a, b);
         }
 
         if let Some(car) = self.layout.car {
@@ -356,6 +497,8 @@ impl TrackEditor {
                 TrackTool::Cone(kind) => cone_color(kind),
                 TrackTool::Car => CAR_COLOR,
                 TrackTool::Line(which) => line_color(which),
+                TrackTool::Select => SELECTION_COLOR,
+                TrackTool::Measure => MEASURE_COLOR,
             };
             ui.horizontal(|ui| {
                 color_swatch(ui, swatch);
@@ -364,6 +507,9 @@ impl TrackEditor {
         }
         ui.weak(self.tool.hint());
         ui.weak("Middle drag: pan · Scroll: zoom");
+        if self.tool == TrackTool::Select {
+            self.selection_panel(ui);
+        }
         ui.add_space(theme::DIALOG_SPACING);
         ui.separator();
 
@@ -386,6 +532,25 @@ impl TrackEditor {
             action = Some(Action::ClearTrack);
         }
         action
+    }
+
+    fn selection_panel(&mut self, ui: &mut egui::Ui) {
+        if self.selection.is_empty() {
+            ui.weak("Nothing selected");
+            return;
+        }
+        ui.label(format!("{} cones selected", self.selection.len()));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Make:");
+            for kind in ConeKind::ALL {
+                if ui.button(kind.label()).clicked() {
+                    self.layout.set_kind(&self.selection, kind);
+                }
+            }
+        });
+        if ui.button("Delete selected").clicked() {
+            self.delete_selection();
+        }
     }
 
     fn car_editor(&mut self, ui: &mut egui::Ui) {
@@ -423,6 +588,13 @@ impl TrackEditor {
                 ui.label(format!("{}: {}", kind.label(), self.layout.count(kind)));
             });
         }
+        let orderable = BOUNDARY_KINDS.iter().any(|&k| self.layout.count(k) >= MIN_ORDERABLE_CONES);
+        let order = ui.add_enabled(orderable, egui::Button::new("Order cones along track")).on_hover_text(
+            "Sort each boundary's cones into driving order, starting next to the car (shortest closed loop)",
+        );
+        if order.clicked() {
+            self.order_boundaries();
+        }
         for which in [TimingLine::Start, TimingLine::Finish] {
             ui.horizontal(|ui| {
                 let line = self.layout.line_mut(which);
@@ -445,6 +617,19 @@ fn color_swatch(ui: &mut egui::Ui, color: Color32) {
 fn world(view: &WorldView<'_>, pos: Pos2) -> Point {
     let (x, y) = view.screen_to_world(pos);
     [x, y]
+}
+
+/// The measured segment with its length and bearing.
+fn draw_measurement(painter: &egui::Painter, from: Pos2, to: Pos2, a: Point, b: Point) {
+    painter.line_segment([from, to], Stroke::new(LINE_WIDTH_PX, MEASURE_COLOR));
+    painter.circle_filled(from, MEASURE_END_RADIUS_PX, MEASURE_COLOR);
+    painter.circle_filled(to, MEASURE_END_RADIUS_PX, MEASURE_COLOR);
+    let bearing = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
+    let text = format!("{:.2} m  {bearing:.1}°", track::distance(a, b));
+    let galley = painter.layout_no_wrap(text, FontId::monospace(LABEL_FONT_SIZE), MEASURE_COLOR);
+    let rect = Align2::LEFT_BOTTOM.anchor_size(to + MEASURE_LABEL_OFFSET, galley.size()).expand(MEASURE_LABEL_PADDING);
+    painter.rect_filled(rect, 0.0, MEASURE_LABEL_BACKGROUND);
+    painter.galley(rect.min + Vec2::splat(MEASURE_LABEL_PADDING), galley, MEASURE_COLOR);
 }
 
 /// An arrowhead at the car position pointing along its heading. World +Y is
@@ -483,6 +668,39 @@ mod tests {
         assert!(editor.layout.cones.is_empty());
         assert!(editor.redo());
         assert_eq!(editor.layout.cones, vec![cone(1.0)]);
+    }
+
+    #[test]
+    fn click_selection_and_shift_toggling() {
+        let mut editor = TrackEditor::default();
+        editor.click_select(Some(3), false);
+        editor.click_select(Some(1), true);
+        editor.click_select(Some(5), true);
+        assert_eq!(editor.selection, vec![1, 3, 5], "kept sorted");
+        editor.click_select(Some(3), true);
+        assert_eq!(editor.selection, vec![1, 5], "shift-click toggles off");
+        editor.click_select(None, true);
+        assert_eq!(editor.selection, vec![1, 5], "shift-click on empty ground keeps it");
+        editor.click_select(None, false);
+        assert!(editor.selection.is_empty());
+    }
+
+    #[test]
+    fn index_changing_operations_drop_the_selection() {
+        let mut editor = TrackEditor::default();
+        editor.set_layout(TrackLayout { cones: vec![cone(1.0), cone(2.0), cone(3.0)], ..TrackLayout::default() });
+        editor.selection = vec![0, 2];
+        editor.delete_selection();
+        assert_eq!(editor.layout.cones, vec![cone(2.0)]);
+        assert!(editor.selection.is_empty());
+
+        editor.observe_edits(false);
+        editor.selection = vec![0];
+        assert!(editor.undo());
+        assert!(editor.selection.is_empty(), "undo can reorder cones");
+        editor.selection = vec![1];
+        editor.order_boundaries();
+        assert!(editor.selection.is_empty());
     }
 
     #[test]

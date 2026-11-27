@@ -130,6 +130,57 @@ impl TrackLayout {
         WorldExtent::from_points(cones.chain(car).chain(lines).map(|[x, y]| (x, y)))
     }
 
+    /// Indices of the cones inside the axis-aligned box spanned by two corners.
+    pub fn cones_in_box(&self, a: Point, b: Point) -> Vec<usize> {
+        let area = WorldExtent::from_points([(a[0], a[1]), (b[0], b[1])]).expect("two corners");
+        (0..self.cones.len())
+            .filter(|&i| area.contains((self.cones[i].position[0], self.cones[i].position[1])))
+            .collect()
+    }
+
+    pub fn translate_cones(&mut self, indices: &[usize], delta: Point) {
+        for &i in indices {
+            if let Some(cone) = self.cones.get_mut(i) {
+                cone.position = [cone.position[0] + delta[0], cone.position[1] + delta[1]];
+            }
+        }
+    }
+
+    pub fn set_kind(&mut self, indices: &[usize], kind: ConeKind) {
+        for &i in indices {
+            if let Some(cone) = self.cones.get_mut(i) {
+                cone.kind = kind;
+            }
+        }
+    }
+
+    /// Removes the given cones (any order, duplicates ignored).
+    pub fn remove_cones(&mut self, indices: &[usize]) {
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.retain(|&i| i < self.cones.len());
+        for &i in sorted.iter().rev() {
+            self.cones.remove(i);
+        }
+    }
+
+    /// Reorders the yellow and blue cones so each boundary is listed in
+    /// driving order, starting next to the car (see [`order_boundary`]).
+    /// Other kinds keep their order.
+    pub fn order_boundaries(&mut self) {
+        let start = self.car.unwrap_or_default();
+        for kind in BOUNDARY_KINDS {
+            let slots: Vec<usize> = (0..self.cones.len()).filter(|&i| self.cones[i].kind == kind).collect();
+            let points: Vec<Point> = slots.iter().map(|&i| self.cones[i].position).collect();
+            let ordered: Vec<Cone> =
+                order_boundary(&points, start).into_iter().map(|k| Cone { kind, position: points[k] }).collect();
+            for (slot, cone) in slots.into_iter().zip(ordered) {
+                self.cones[slot] = cone;
+            }
+        }
+    }
+
     /// Things a simulator might reject or that are probably unfinished.
     pub fn export_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
@@ -163,6 +214,84 @@ impl TrackLayout {
             extra: self.extra.clone(),
         }
     }
+}
+
+/// Cone kinds that form the track's two boundaries.
+pub const BOUNDARY_KINDS: [ConeKind; 2] = [ConeKind::Yellow, ConeKind::Blue];
+
+/// Order in which to visit `points` as one closed boundary: the shortest
+/// loop found by nearest-neighbour construction plus 2-opt improvement
+/// (reversing any segment that shortens the loop, until none does), then
+/// rotated to start at the point nearest the car and oriented so it
+/// proceeds in the car's heading direction.
+pub fn order_boundary(points: &[Point], car: Pose) -> Vec<usize> {
+    if points.len() < 3 {
+        return (0..points.len()).collect();
+    }
+    let start = nearest_index(points, car.position);
+    let mut tour = nearest_neighbour_tour(points, start);
+    improve_with_two_opt(points, &mut tour);
+
+    let offset = tour.iter().position(|&i| i == start).expect("tour visits every point");
+    tour.rotate_left(offset);
+    let heading = [car.heading_rad.cos(), car.heading_rad.sin()];
+    let along = |i: usize| {
+        let d = sub(points[i], points[start]);
+        d[0] * heading[0] + d[1] * heading[1]
+    };
+    // Of the two neighbours of the start, the one further ahead comes next.
+    if along(tour[tour.len() - 1]) > along(tour[1]) {
+        tour[1..].reverse();
+    }
+    tour
+}
+
+fn nearest_index(points: &[Point], target: Point) -> usize {
+    (0..points.len()).min_by(|&a, &b| distance(points[a], target).total_cmp(&distance(points[b], target))).unwrap_or(0)
+}
+
+fn nearest_neighbour_tour(points: &[Point], start: usize) -> Vec<usize> {
+    let mut visited = vec![false; points.len()];
+    let mut tour = Vec::with_capacity(points.len());
+    let mut current = start;
+    loop {
+        visited[current] = true;
+        tour.push(current);
+        let next = (0..points.len())
+            .filter(|&i| !visited[i])
+            .min_by(|&a, &b| distance(points[current], points[a]).total_cmp(&distance(points[current], points[b])));
+        match next {
+            Some(i) => current = i,
+            None => return tour,
+        }
+    }
+}
+
+/// Smallest length gain worth another 2-opt pass (metres); guards against
+/// looping on floating-point noise.
+const TWO_OPT_MIN_GAIN_M: f64 = 1e-9;
+
+fn improve_with_two_opt(points: &[Point], tour: &mut [usize]) {
+    let n = tour.len();
+    let mut improved = true;
+    while improved {
+        improved = false;
+        for i in 0..n - 1 {
+            for j in i + 2..n {
+                let d = |a: usize, b: usize| distance(points[tour_at(tour, a)], points[tour_at(tour, b)]);
+                // Replace edges (i, i+1) and (j, j+1) with (i, j) and (i+1, j+1).
+                let gain = d(i, i + 1) + d(j, j + 1) - d(i, j) - d(i + 1, j + 1);
+                if gain > TWO_OPT_MIN_GAIN_M {
+                    tour[i + 1..=j].reverse();
+                    improved = true;
+                }
+            }
+        }
+    }
+}
+
+fn tour_at(tour: &[usize], position: usize) -> usize {
+    tour[position % tour.len()]
 }
 
 pub fn distance(a: Point, b: Point) -> f64 {
@@ -427,6 +556,68 @@ mod tests {
         assert!(close(local.cones[0].position, [1.0, 1.0]), "{:?}", local.cones[0].position);
         let start = local.start_line.unwrap();
         assert!(close(start[0], [5.0, 0.0]) && close(start[1], [5.0, -1.0]), "{start:?}");
+    }
+
+    fn loop_length(points: &[Point], order: &[usize]) -> f64 {
+        (0..order.len()).map(|k| distance(points[order[k]], points[order[(k + 1) % order.len()]])).sum()
+    }
+
+    #[test]
+    fn shuffled_ring_is_ordered_in_driving_direction() {
+        // 24 cones on a circle around the origin; the car sits next to the
+        // one at angle 0 and drives counter-clockwise (+Y).
+        let ring: Vec<Point> = (0..24)
+            .map(|k| {
+                let angle = f64::from(k) * std::f64::consts::TAU / 24.0;
+                [10.0 * angle.cos(), 10.0 * angle.sin()]
+            })
+            .collect();
+        let shuffled_order = [7, 19, 0, 13, 4, 22, 9, 1, 16, 11, 3, 20, 6, 14, 23, 2, 18, 8, 12, 5, 21, 15, 10, 17];
+        let shuffled: Vec<Point> = shuffled_order.iter().map(|&k| ring[k]).collect();
+        let car = Pose { position: [10.5, 0.0], heading_rad: std::f64::consts::FRAC_PI_2 };
+
+        let order = order_boundary(&shuffled, car);
+        let visited: Vec<usize> = order.iter().map(|&i| shuffled_order[i]).collect();
+        assert_eq!(visited, (0..24).collect::<Vec<_>>(), "starts at the car, counter-clockwise");
+    }
+
+    #[test]
+    fn ordering_the_sample_track_never_lengthens_its_boundaries() {
+        let mut layout = TrackLayout::from_map(sample()).layout;
+        let boundary = |layout: &TrackLayout, kind: ConeKind| -> Vec<Point> {
+            layout.cones.iter().filter(|c| c.kind == kind).map(|c| c.position).collect()
+        };
+        let before: Vec<f64> = BOUNDARY_KINDS
+            .iter()
+            .map(|&k| {
+                let p = boundary(&layout, k);
+                loop_length(&p, &(0..p.len()).collect::<Vec<_>>())
+            })
+            .collect();
+        layout.order_boundaries();
+        for (k, &kind) in BOUNDARY_KINDS.iter().enumerate() {
+            let p = boundary(&layout, kind);
+            let after = loop_length(&p, &(0..p.len()).collect::<Vec<_>>());
+            assert!(after <= before[k] + 1e-9, "{kind:?}: {after} > {}", before[k]);
+        }
+        assert_eq!(layout.count(ConeKind::Orange), 9, "other kinds untouched");
+    }
+
+    #[test]
+    fn selection_operations_act_on_exactly_the_given_cones() {
+        let cone = |x: f64| Cone { kind: ConeKind::Blue, position: [x, 0.0] };
+        let mut layout = TrackLayout { cones: (0..5).map(|i| cone(f64::from(i))).collect(), ..TrackLayout::default() };
+        let picked = layout.cones_in_box([3.5, 1.0], [0.5, -1.0]);
+        assert_eq!(picked, vec![1, 2, 3], "corners in any order");
+
+        layout.translate_cones(&picked, [0.0, 2.0]);
+        layout.set_kind(&picked, ConeKind::Orange);
+        assert_eq!(layout.cones[2], Cone { kind: ConeKind::Orange, position: [2.0, 2.0] });
+        assert_eq!(layout.cones[0], cone(0.0), "unselected cones untouched");
+
+        layout.remove_cones(&[3, 1, 3, 99]);
+        let xs: Vec<f64> = layout.cones.iter().map(|c| c.position[0]).collect();
+        assert_eq!(xs, vec![0.0, 2.0, 4.0]);
     }
 
     #[test]

@@ -154,6 +154,8 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas â†
 - The car is `Option<Pose>`: unplaced in a project means "no car_position key"; export (`SimulatorMap::for_export`) always writes one (origin + warning). Unknown map keys are kept in `extra` and written back.
 - `serde_json` uses `float_roundtrip`: without it, parsing via `serde_json::Value` (as project loading does) changes coordinates in the last digit. A test guards exact round-trips.
 - Without any calibrated photo the merged view shows an empty world (`warp::empty_map`) sized to the track's `bounds()`, so tracks can be imported and edited before calibration.
+- Tools: Select (click / Shift-click / rubber band; drag a selected cone to move all; Delete; "Make:" kind buttons), Measure (snapping, length and bearing; not saved), cone kinds, car, lines. The selection stores cone indices, so every operation that removes or reorders cones calls `forget_indices()`.
+- "Order cones along track" (`TrackLayout::order_boundaries` â†’ `track::order_boundary`): per boundary kind, nearest-neighbour loop + 2-opt, rotated to start at the cone nearest the car and oriented along its heading. Selection operations live in the pure model (`cones_in_box`, `translate_cones`, `set_kind`, `remove_cones`).
 - Editor interactions: a cone tool click on an existing cone changes its kind; Delete/Backspace removes the hovered cone; each timing line has its own Clear button. Track and layer-alignment edits have undo (alignment history resets when the tab set changes).
 - CLI: `homokuzel export-track project.json [map.json] [--relative-to-car]`. Flags belong to exactly one subcommand (`COMMAND_FLAGS`).
 
