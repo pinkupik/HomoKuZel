@@ -96,7 +96,8 @@ impl TrackTool {
 /// A primary-button drag in progress.
 #[derive(Debug, Clone, Copy)]
 enum Gesture {
-    MoveCone(usize),
+    /// Keeps the cone's offset from the pointer, so it doesn't jump on grab.
+    MoveCone { index: usize, grab_offset: Point },
     AimCar,
     DrawLine { which: TimingLine, from: Point },
 }
@@ -202,14 +203,25 @@ impl TrackEditor {
         }
         if response.secondary_clicked() {
             if let Some(i) = self.cone_at(view, pos) {
-                self.layout.cones.remove(i);
+                self.remove_cone(i);
             }
         }
     }
 
+    /// Removes a cone and cancels any gesture, whose stored index could now
+    /// point at a different cone.
+    fn remove_cone(&mut self, index: usize) {
+        self.layout.cones.remove(index);
+        self.gesture = None;
+    }
+
     fn begin_gesture(&mut self, view: &WorldView<'_>, origin: Pos2) -> Option<Gesture> {
         match self.tool {
-            TrackTool::Cone(_) => self.cone_at(view, origin).map(Gesture::MoveCone),
+            TrackTool::Cone(_) => self.cone_at(view, origin).map(|index| {
+                let grabbed = world(view, origin);
+                let cone = self.layout.cones[index].position;
+                Gesture::MoveCone { index, grab_offset: [cone[0] - grabbed[0], cone[1] - grabbed[1]] }
+            }),
             TrackTool::Car => {
                 self.layout.car.position = world(view, origin);
                 Some(Gesture::AimCar)
@@ -220,7 +232,12 @@ impl TrackEditor {
 
     fn continue_gesture(&mut self, view: &WorldView<'_>, gesture: Gesture, pos: Pos2) {
         match gesture {
-            Gesture::MoveCone(i) => self.layout.cones[i].position = world(view, pos),
+            Gesture::MoveCone { index, grab_offset } => {
+                let pointer = world(view, pos);
+                if let Some(cone) = self.layout.cones.get_mut(index) {
+                    cone.position = [pointer[0] + grab_offset[0], pointer[1] + grab_offset[1]];
+                }
+            }
             Gesture::AimCar => {
                 let target = world(view, pos);
                 let car = self.layout.car.position;

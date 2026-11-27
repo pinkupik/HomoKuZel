@@ -187,7 +187,11 @@ impl HomoKuzelApp {
                 self.tabs.iter_mut().for_each(|t| t.dirty = true);
                 self.merged.dirty = true;
             }
-            Action::ClearPoints(i) => self.tabs[i].clear_points(),
+            Action::ClearPoints(i) => {
+                if let Some(tab) = self.tabs.get_mut(i) {
+                    tab.clear_points();
+                }
+            }
             Action::ImportTrack => self.import_track_dialog(),
             Action::ExportTrack => self.export_track_dialog(),
             Action::ClearTrack => self.track.layout = Default::default(),
@@ -315,10 +319,11 @@ impl eframe::App for HomoKuzelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.intercept_close(&ctx);
-        let mut actions = self.dropped_files(&ctx);
-
-        // While a dialog waits for input, shortcuts must not act behind it.
+        // While a dialog waits for input, nothing may change the state the
+        // dialog refers to (e.g. tab indices in a pending confirmation).
+        let mut actions = Vec::new();
         if !self.awaiting_dialog_input() {
+            actions.extend(self.dropped_files(&ctx));
             actions.extend(shortcuts::pressed(&ctx));
         }
         actions.extend(self.toolbar(ui));

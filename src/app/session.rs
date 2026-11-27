@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::confirm::{self, Choice, Confirmation};
 use super::{dialogs, Action, ActiveTab, HomoKuzelApp, APP_TITLE};
-use crate::project::Project;
+use crate::project::{self, JsonDocument, Project};
 use crate::track::SimulatorMap;
 
 const UNSAVED_PROJECT_NAME: &str = "untitled";
@@ -46,7 +46,13 @@ impl HomoKuzelApp {
         let unsaved = || discard("You have unsaved changes. They will be lost.".to_string());
         match action {
             Action::LoadProject | Action::Quit if self.is_modified() => unsaved(),
-            Action::OpenFile(path) if dialogs::is_project_file(path) && self.is_modified() => unsaved(),
+            Action::OpenFile(path) if dialogs::is_project_file(path) => match project::classify_json(path) {
+                Ok(JsonDocument::Project) if self.is_modified() => unsaved(),
+                Ok(JsonDocument::TrackMap) if !self.track.layout.is_empty() => {
+                    discard("Importing this track map replaces the current track layout.".to_string())
+                }
+                _ => None,
+            },
             Action::CloseTab(i) => self.tabs.get(*i).filter(|t| !t.points.is_empty()).and_then(|t| {
                 discard(format!("Close \"{}\"? Its {} reference points will be lost.", t.name, t.points.len()))
             }),
@@ -131,6 +137,56 @@ mod tests {
         HomoKuzelApp::with_preferences(&egui::Context::default(), Preferences::default())
     }
 
+    fn sample_map() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample_map.json")
+    }
+
+    fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("homokuzel_session_{}_{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn opening_a_track_map_imports_it_instead_of_replacing_the_session() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.tabs[0].add_point((1.0, 2.0), (3.0, 4.0));
+        assert!(app.confirmation_for(&Action::OpenFile(sample_map())).is_none(), "no track yet: nothing to replace");
+
+        app.open_path(&ctx, &sample_map());
+        assert_eq!(app.tabs[0].points.len(), 1, "photo tabs untouched");
+        assert_eq!(app.track.layout.count(crate::track::ConeKind::Yellow), 99);
+        assert!(app.confirmation_for(&Action::OpenFile(sample_map())).is_some(), "would replace the track");
+    }
+
+    #[test]
+    fn a_pending_confirmation_freezes_input_and_stale_indices_are_harmless() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.tabs[0].add_point((1.0, 2.0), (3.0, 4.0));
+        app.request(&ctx, Action::ClearPoints(0));
+        assert!(app.awaiting_dialog_input(), "drops and shortcuts are ignored while the dialog is open");
+        app.perform(&ctx, Action::ClearPoints(7));
+        app.perform(&ctx, Action::CloseTab(7));
+    }
+
+    #[test]
+    fn a_project_with_a_damaged_track_loads_what_it_can_and_counts_as_modified() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let file = temp_file(
+            "damaged.json",
+            r#"{"tabs": [], "track": {"blue_cones": [[1, 2]], "start_line": [[0, 0]]}}"#,
+        );
+        let warnings = app.load_project(&ctx, &file).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(app.track.layout.count(crate::track::ConeKind::Blue), 1, "valid cones kept");
+        assert!(app.is_modified(), "saving would change the file, so the user must be told");
+    }
+
     #[test]
     fn modified_is_derived_from_the_saved_baseline() {
         let mut app = app();
@@ -160,7 +216,8 @@ mod tests {
         assert!(app.confirmation_for(&Action::ClearPoints(1)).is_some());
         assert!(app.confirmation_for(&Action::LoadProject).is_some());
         assert!(app.confirmation_for(&Action::Quit).is_some());
-        assert!(app.confirmation_for(&Action::OpenFile("x.json".into())).is_some());
+        let project_file = temp_file("project.json", r#"{"tabs": []}"#);
+        assert!(app.confirmation_for(&Action::OpenFile(project_file)).is_some());
         assert!(app.confirmation_for(&Action::OpenFile("x.png".into())).is_none(), "images open in a free tab");
         assert!(app.confirmation_for(&Action::SaveProject).is_none());
         assert!(app.confirmation_for(&Action::ImportTrack).is_none(), "empty track: nothing to replace");

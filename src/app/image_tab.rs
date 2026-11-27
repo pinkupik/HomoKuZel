@@ -148,6 +148,8 @@ impl ImageTab {
         self.dragging = None;
         self.calibration = None;
         self.preview = None;
+        // The alignment (and its pivot) belonged to the previous photo.
+        self.adjustment = LayerAdjustment { enabled: self.adjustment.enabled, ..LayerAdjustment::default() };
         self.photo_view.reset();
         self.preview_view.reset();
         self.status = Status::info(format!("Loaded {}. Click the photo to add reference points.", self.name));
@@ -276,10 +278,13 @@ impl ImageTab {
         warp::render_map(&[layer], &RenderParams::new(settings, max_canvas_dim))
     }
 
-    /// Fixes the alignment pivot at the current extent centre the first time
-    /// the tab calibrates, so later changes to the extent can't move it.
-    fn pin_pivot(&mut self, calibration: &Calibration) {
-        if self.adjustment.pivot.is_none() {
+    /// Fixes the alignment pivot at the current extent centre once the layer
+    /// is actually aligned, so later changes to the extent can't move it.
+    /// An unaligned layer needs no pivot, and pinning one would change the
+    /// project as a side effect of merely calibrating (which undo can't revert).
+    pub fn pin_pivot_if_aligned(&mut self) {
+        let Some(calibration) = &self.calibration else { return };
+        if self.adjustment.pivot.is_none() && !self.adjustment.is_identity_alignment() {
             let (x, y) = calibration.image_extent.center();
             self.adjustment.pivot = Some([x, y]);
         }
@@ -322,8 +327,8 @@ impl ImageTab {
         };
         match calibration::calibrate(&self.points, image.pixels.dimensions(), settings.max_range_m) {
             Ok(calibration) => {
-                self.pin_pivot(&calibration);
                 self.calibration = Some(calibration);
+                self.pin_pivot_if_aligned();
             }
             Err(e @ CalibrationError::NotEnoughPoints { .. }) => return Status::warning(e.to_string()),
             Err(e) => return Status::error(e.to_string()),
@@ -461,6 +466,35 @@ mod tests {
         assert!(tab.redo_points());
         assert_eq!(tab.points.len(), 1);
         assert!(tab.dirty, "restored points must be recalibrated");
+    }
+
+    /// Calibrating an unaligned layer must not change the project, or undoing
+    /// back to the saved points would still leave it "modified".
+    #[test]
+    fn calibrating_an_unaligned_layer_pins_nothing() {
+        let dir = std::env::temp_dir().join(format!("homokuzel_nopin_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        RgbaImage::new(200, 100).save(dir.join("photo.png")).unwrap();
+        let at = |u: f64, v: f64| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: -v };
+        let record = ImageTabRecord {
+            name: "photo.png".into(),
+            image_path: Some(PathBuf::from("photo.png")),
+            points: vec![at(10.0, 10.0), at(60.0, 10.0), at(60.0, 60.0), at(10.0, 60.0)],
+            adjustment: LayerAdjustment::default(),
+        };
+        let ctx = egui::Context::default();
+        let (mut tab, _) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        tab.recompute(&RenderSettings::default());
+        assert!(tab.is_calibrated());
+        assert_eq!(tab.adjustment.pivot, None);
+
+        tab.adjustment.rotation_deg = 2.0;
+        tab.pin_pivot_if_aligned();
+        assert!(tab.adjustment.pivot.is_some(), "aligning pins it");
+
+        tab.open_image(&ctx, &dir.join("photo.png")).unwrap();
+        assert_eq!(tab.adjustment, LayerAdjustment::default(), "a new photo starts unaligned");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

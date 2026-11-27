@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 
 use super::image_tab::ImageTab;
-use super::merge_view::{self, MergedMap};
+use super::merge_view::{self, MergeMode, MergedMap};
 use super::status::Status;
 use super::{dialogs, Action, ActiveTab, HomoKuzelApp, FIRST_TAB_ID};
-use crate::project::Project;
+use crate::project::{self, JsonDocument, Project};
 use crate::track::{self, TrackLayout};
 use crate::warp;
 
@@ -33,7 +33,11 @@ impl HomoKuzelApp {
     /// into the active tab if it is empty, otherwise into a new tab.
     pub(super) fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         if dialogs::is_project_file(path) {
-            self.load_project_reporting(ctx, path);
+            match project::classify_json(path) {
+                Ok(JsonDocument::Project) => self.load_project_reporting(ctx, path),
+                Ok(JsonDocument::TrackMap) => self.import_track_from(path),
+                Err(e) => self.status = Status::error(format!("Cannot open: {e:#}")),
+            }
         } else if dialogs::is_image_file(path) {
             let target = match self.active {
                 ActiveTab::Image(i) if !self.tabs[i].has_image() => i,
@@ -122,7 +126,7 @@ impl HomoKuzelApp {
 
     /// Replaces the session with a saved project. Returns one warning per tab
     /// whose image could not be loaded.
-    fn load_project(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<Vec<String>> {
+    pub(super) fn load_project(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<Vec<String>> {
         let project = Project::load(path).with_context(|| format!("reading {}", path.display()))?;
 
         let mut warnings = Vec::new();
@@ -142,13 +146,11 @@ impl HomoKuzelApp {
         }
 
         self.settings = project.settings;
-        match TrackLayout::try_from(project.track) {
-            Ok(layout) => self.track.set_layout(layout),
-            Err(e) => {
-                warnings.push(format!("track: {e:#}"));
-                self.track.set_layout(TrackLayout::default());
-            }
-        }
+        let on_disk_track = project.track.clone();
+        let imported = TrackLayout::from_map(project.track);
+        let track_was_altered = !imported.warnings.is_empty();
+        warnings.extend(imported.warnings.into_iter().map(|w| format!("track: {w}")));
+        self.track.set_layout(imported.layout);
         self.project_path = Some(path.to_path_buf());
         self.prefs.remember_file(path);
         self.merged = MergedMap { dirty: true, ..MergedMap::default() };
@@ -157,6 +159,13 @@ impl HomoKuzelApp {
         // status; that also pins alignment pivots, which belong to the baseline.
         self.recompute_dirty(ctx);
         self.mark_saved();
+        if track_was_altered {
+            // The baseline is what is on disk: the dropped parts show as an
+            // unsaved change instead of silently vanishing on the next save.
+            self.saved_project.track = on_disk_track;
+        }
+        // Whatever was pending referred to the previous session.
+        self.confirmation = None;
         Ok(warnings)
     }
 
@@ -175,12 +184,23 @@ impl HomoKuzelApp {
     // ----- Track map ----------------------------------------------------------
 
     pub(super) fn import_track_dialog(&mut self) {
-        let Some(path) = dialogs::pick_track_map(self.start_dir().as_deref()) else { return };
-        self.status = match track::load_map(&path) {
-            Ok(layout) => {
-                self.prefs.remember_file(&path);
-                self.track.set_layout(layout);
-                Status::success(format!("Imported track from {}", dialogs::display_name(&path)))
+        if let Some(path) = dialogs::pick_track_map(self.start_dir().as_deref()) {
+            self.import_track_from(&path);
+        }
+    }
+
+    fn import_track_from(&mut self, path: &Path) {
+        self.status = match track::load_map(path) {
+            Ok(imported) => {
+                self.prefs.remember_file(path);
+                self.track.set_layout(imported.layout);
+                self.merged.mode = MergeMode::Track;
+                self.select(ActiveTab::Merge);
+                let name = dialogs::display_name(path);
+                match imported.warnings.as_slice() {
+                    [] => Status::success(format!("Imported track from {name}")),
+                    warnings => Status::warning(format!("Imported track from {name}, but: {}", warnings.join("; "))),
+                }
             }
             Err(e) => Status::error(format!("Import failed: {e:#}")),
         };

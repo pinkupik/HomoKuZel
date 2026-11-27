@@ -42,8 +42,8 @@ pub struct LayerAdjustment {
     pub scale: f64,
     pub opacity: f32,
     /// Layer-local world point (metres) that rotation and scale act about.
-    /// Pinned once the layer is first calibrated, so later edits to its
-    /// points or the range limit never move an already aligned layer.
+    /// Pinned as soon as the layer is aligned (non-identity) and calibrated,
+    /// so later edits to its points or the range never move it.
     /// `None` (older projects, uncalibrated tabs) means "centre of the
     /// layer's ground extent", the behaviour before the pivot was stored.
     pub pivot: Option<[f64; 2]>,
@@ -58,6 +58,16 @@ impl Default for LayerAdjustment {
 impl LayerAdjustment {
     pub fn pivot_or(&self, fallback: (f64, f64)) -> (f64, f64) {
         self.pivot.map_or(fallback, |[x, y]| (x, y))
+    }
+
+    /// No offset, rotation or scaling (opacity and enabled state don't move
+    /// the layer).
+    pub fn is_identity_alignment(&self) -> bool {
+        let neutral = Self::default();
+        self.offset_x == neutral.offset_x
+            && self.offset_y == neutral.offset_y
+            && self.rotation_deg == neutral.rotation_deg
+            && self.scale == neutral.scale
     }
 
     /// Back to no offset, rotation or scaling and full opacity, keeping the
@@ -134,9 +144,15 @@ impl Project {
         })
     }
 
+    /// Loads a project file. Every field has a default, so any JSON object
+    /// would parse; files without project content are rejected instead of
+    /// silently becoming an empty project.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let f = std::fs::File::open(path)?;
-        let mut project: Project = serde_json::from_reader(f)?;
+        let value = read_json(path)?;
+        if !looks_like_project(&value) {
+            anyhow::bail!("{} is not a HomoKuŽel project (no \"tabs\")", path.display());
+        }
+        let mut project: Project = serde_json::from_value(value).with_context(|| format!("parsing {}", path.display()))?;
         if project.tabs.is_empty() {
             if let Some(img_path) = project.image_path.take() {
                 let points = project.points.take().unwrap_or_default();
@@ -153,6 +169,37 @@ impl Project {
             }
         }
         Ok(project)
+    }
+}
+
+/// What kind of document a `.json` file holds; both share the extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonDocument {
+    Project,
+    TrackMap,
+}
+
+/// Top-level keys of a project (current `tabs`, or the legacy single-image format).
+const PROJECT_KEYS: &[&str] = &["tabs", "image_path"];
+
+fn read_json(path: &Path) -> anyhow::Result<serde_json::Value> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    serde_json::from_reader(file).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn looks_like_project(value: &serde_json::Value) -> bool {
+    PROJECT_KEYS.iter().any(|key| value.get(key).is_some())
+}
+
+/// Tells a project from a simulator track map by content.
+pub fn classify_json(path: &Path) -> anyhow::Result<JsonDocument> {
+    let value = read_json(path)?;
+    if looks_like_project(&value) {
+        Ok(JsonDocument::Project)
+    } else if crate::track::looks_like_map(&value) {
+        Ok(JsonDocument::TrackMap)
+    } else {
+        anyhow::bail!("{} is neither a HomoKuŽel project nor a track map", path.display())
     }
 }
 
@@ -235,6 +282,14 @@ mod tests {
         assert_eq!(loaded.tabs[0].adjustment.rotation_deg, 120.0);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file must be renamed away");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_simulator_map_is_not_a_project() {
+        let map = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample_map.json");
+        let error = Project::load(&map).expect_err("must not load as an (empty) project");
+        assert!(format!("{error:#}").contains("not a HomoKuŽel project"), "{error:#}");
+        assert_eq!(classify_json(&map).unwrap(), JsonDocument::TrackMap);
     }
 
     #[test]

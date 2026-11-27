@@ -155,7 +155,10 @@ pub fn layer_controls(ui: &mut egui::Ui, tabs: &mut [ImageTab], selected: &mut u
         ui.label(
             RichText::new(format!("Adjust Layer {}: {}", *selected + 1, tab.name)).strong().color(theme::HIGHLIGHT),
         );
-        changed |= adjustment_editor(ui, &mut tab.adjustment);
+        if adjustment_editor(ui, &mut tab.adjustment) {
+            tab.pin_pivot_if_aligned();
+            changed = true;
+        }
     }
     changed
 }

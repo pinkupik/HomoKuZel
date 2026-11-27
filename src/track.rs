@@ -6,6 +6,9 @@
 //! simulator format (a car at the origin with heading 0 faces +X, with blue
 //! cones on its left at +Y and yellow cones on its right at -Y).
 
+use std::path::Path;
+
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 /// A 2D point as stored in JSON: `[x, y]` in metres.
@@ -206,41 +209,63 @@ impl From<&TrackLayout> for SimulatorMap {
     }
 }
 
-impl TryFrom<SimulatorMap> for TrackLayout {
-    type Error = anyhow::Error;
+/// A layout read from a map, plus what had to be dropped to read it.
+#[derive(Debug)]
+pub struct ImportedLayout {
+    pub layout: TrackLayout,
+    pub warnings: Vec<String>,
+}
 
-    fn try_from(map: SimulatorMap) -> anyhow::Result<Self> {
-        let line = |name: &str, points: &[Point]| -> anyhow::Result<Option<Line>> {
-            match points {
-                [] => Ok(None),
-                [a, b] => Ok(Some([*a, *b])),
-                _ => anyhow::bail!("{name} must have 0 or 2 points, found {}", points.len()),
+impl TrackLayout {
+    /// Converts a map, keeping everything that is valid: one malformed line
+    /// must not cost the user hundreds of cones.
+    pub fn from_map(map: SimulatorMap) -> ImportedLayout {
+        let mut warnings = Vec::new();
+        let mut line = |which: TimingLine, points: &[Point]| match points {
+            [] => None,
+            [a, b] => Some([*a, *b]),
+            _ => {
+                warnings.push(format!(
+                    "{} line ignored: it needs 2 points, found {}",
+                    which.label().to_lowercase(),
+                    points.len()
+                ));
+                None
             }
         };
+        let start_line = line(TimingLine::Start, &map.start_line);
+        let finish_line = line(TimingLine::Finish, &map.finish_line);
         let cones = ConeKind::ALL
             .iter()
             .flat_map(|&kind| map.cones(kind).iter().map(move |&position| Cone { kind, position }))
             .collect();
-        Ok(Self {
+        let layout = Self {
             cones,
             car: Pose { position: map.car_position, heading_rad: map.car_heading },
-            start_line: line("start_line", &map.start_line)?,
-            finish_line: line("finish_line", &map.finish_line)?,
-        })
+            start_line,
+            finish_line,
+        };
+        ImportedLayout { layout, warnings }
     }
 }
 
+/// Top-level keys that identify a simulator map.
+const MAP_KEYS: &[&str] = &["car_position", "yellow_cones", "blue_cones", "orange_cones", "big_cones"];
+
+/// Whether a JSON document looks like a simulator map.
+pub fn looks_like_map(value: &serde_json::Value) -> bool {
+    MAP_KEYS.iter().any(|key| value.get(key).is_some())
+}
+
 /// Reads a simulator map file.
-pub fn load_map(path: &std::path::Path) -> anyhow::Result<TrackLayout> {
-    use anyhow::Context as _;
+pub fn load_map(path: &Path) -> anyhow::Result<ImportedLayout> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let map: SimulatorMap = serde_json::from_reader(file).with_context(|| format!("parsing {}", path.display()))?;
-    map.try_into()
+    Ok(TrackLayout::from_map(map))
 }
 
 /// Writes a simulator map file.
-pub fn save_map(layout: &TrackLayout, path: &std::path::Path) -> anyhow::Result<()> {
-    use anyhow::Context as _;
+pub fn save_map(layout: &TrackLayout, path: &Path) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(&SimulatorMap::from(layout))?;
     std::fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
@@ -262,7 +287,7 @@ mod tests {
 
     #[test]
     fn sample_map_imports_with_every_cone() {
-        let layout = TrackLayout::try_from(sample()).unwrap();
+        let layout = TrackLayout::from_map(sample()).layout;
         assert_eq!(layout.count(ConeKind::Yellow), 99);
         assert_eq!(layout.count(ConeKind::Blue), 97);
         assert_eq!(layout.count(ConeKind::Orange), 9);
@@ -274,7 +299,7 @@ mod tests {
     #[test]
     fn sample_map_roundtrips_exactly() {
         let original = sample();
-        let layout = TrackLayout::try_from(original.clone()).unwrap();
+        let layout = TrackLayout::from_map(original.clone()).layout;
         assert_eq!(SimulatorMap::from(&layout), original, "cone order within each kind is preserved");
         let json = serde_json::to_value(SimulatorMap::from(&layout)).unwrap();
         let expected: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
@@ -282,14 +307,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_default_and_bad_lines_are_rejected() {
+    fn missing_fields_default_and_bad_lines_are_dropped_with_a_warning() {
         let partial: SimulatorMap = serde_json::from_str(r#"{"blue_cones": [[1, 2]]}"#).unwrap();
-        let layout = TrackLayout::try_from(partial).unwrap();
+        let layout = TrackLayout::from_map(partial).layout;
         assert_eq!(layout.cones, vec![Cone { kind: ConeKind::Blue, position: [1.0, 2.0] }]);
         assert_eq!(layout.start_line, None);
 
-        let bad: SimulatorMap = serde_json::from_str(r#"{"start_line": [[0, 0]]}"#).unwrap();
-        assert!(TrackLayout::try_from(bad).is_err());
+        let bad: SimulatorMap =
+            serde_json::from_str(r#"{"start_line": [[0, 0]], "blue_cones": [[1, 2]], "finish_line": [[0, 0], [1, 1]]}"#)
+                .unwrap();
+        let imported = TrackLayout::from_map(bad);
+        assert_eq!(imported.layout.start_line, None, "malformed line dropped");
+        assert_eq!(imported.layout.count(ConeKind::Blue), 1, "everything valid is kept");
+        assert!(imported.layout.finish_line.is_some());
+        assert_eq!(imported.warnings.len(), 1);
     }
 
     #[test]
@@ -322,7 +353,7 @@ mod tests {
 
     #[test]
     fn nearest_cone_respects_the_pick_distance() {
-        let layout = TrackLayout::try_from(sample()).unwrap();
+        let layout = TrackLayout::from_map(sample()).layout;
         let target = layout.cones[3].position;
         let hit = layout.nearest_cone([target[0] + 0.05, target[1]], 0.3).unwrap();
         assert_eq!(layout.cones[hit].position, target);
