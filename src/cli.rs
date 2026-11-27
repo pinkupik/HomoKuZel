@@ -64,7 +64,7 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
     let tabs: Vec<CalibratedTab> = project
         .tabs
         .iter()
-        .filter_map(|record| match calibrate_tab(project_file, record) {
+        .filter_map(|record| match calibrate_tab(project_file, record, project.max_range_m) {
             Ok(tab) => Some(tab),
             Err(e) => {
                 eprintln!("Skipping tab '{}': {e:#}", record.name);
@@ -101,11 +101,15 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
     Ok(())
 }
 
-fn calibrate_tab<'a>(project_file: &Path, record: &'a ImageTabRecord) -> anyhow::Result<CalibratedTab<'a>> {
+fn calibrate_tab<'a>(
+    project_file: &Path,
+    record: &'a ImageTabRecord,
+    max_range_m: f64,
+) -> anyhow::Result<CalibratedTab<'a>> {
     let stored_path = record.image_path.as_deref().context("tab has no image")?;
     let path = project::resolve_image_path(project_file, stored_path);
     let image = image::open(&path).with_context(|| format!("opening {}", path.display()))?.into_rgba8();
-    let calibration = calibration::calibrate(&record.points, image.dimensions())?;
+    let calibration = calibration::calibrate(&record.points, image.dimensions(), max_range_m)?;
     Ok(CalibratedTab { record, image, calibration })
 }
 

@@ -12,6 +12,9 @@ use nalgebra::{Matrix3, SymmetricEigen};
 
 use crate::geometry::transform_point;
 
+/// A homography has 8 degrees of freedom; each correspondence fixes 2.
+pub const MIN_CORRESPONDENCES: usize = 4;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Correspondence {
     pub pixel: (f64, f64),
@@ -51,11 +54,11 @@ fn normalize_points(pts: &[(f64, f64)]) -> (Matrix3<f64>, Vec<(f64, f64)>) {
 }
 
 /// Solves for H (mapping `src` -> `dst`) using normalized DLT + SVD.
-/// Requires at least 4 correspondences that are not all collinear.
+/// Requires at least [`MIN_CORRESPONDENCES`] correspondences, not all collinear.
 pub fn solve_homography(correspondences: &[Correspondence]) -> anyhow::Result<HomographyResult> {
     let n = correspondences.len();
-    if n < 4 {
-        anyhow::bail!("need at least 4 correspondences, got {n}");
+    if n < MIN_CORRESPONDENCES {
+        anyhow::bail!("need at least {MIN_CORRESPONDENCES} correspondences, got {n}");
     }
 
     let src_pts: Vec<(f64, f64)> = correspondences.iter().map(|c| c.pixel).collect();
@@ -108,6 +111,28 @@ pub fn solve_homography(correspondences: &[Correspondence]) -> anyhow::Result<Ho
     let h_world_to_img = h.try_inverse();
 
     Ok(HomographyResult { h_img_to_world: h, h_world_to_img, reproj_errors, rms_error, max_error })
+}
+
+/// For each correspondence: the RMS error (metres) of a fit made from all the
+/// *other* correspondences, or `None` when that fit would not be
+/// overdetermined (its residuals would be trivially zero) or fails.
+///
+/// A single bad point is the one whose removal leaves the others fitting
+/// well. This is more reliable than each point's own held-out error, which
+/// is inflated at high-leverage points (e.g. image corners) whenever the bad
+/// point is still part of the fit that has to extrapolate to them.
+pub fn rms_without_each(correspondences: &[Correspondence]) -> Vec<Option<f64>> {
+    let overdetermined = correspondences.len() > MIN_CORRESPONDENCES + 1;
+    (0..correspondences.len())
+        .map(|removed| {
+            if !overdetermined {
+                return None;
+            }
+            let others: Vec<Correspondence> =
+                correspondences.iter().enumerate().filter_map(|(i, c)| (i != removed).then_some(*c)).collect();
+            solve_homography(&others).ok().map(|fit| fit.rms_error).filter(|e| e.is_finite())
+        })
+        .collect()
 }
 
 #[cfg(test)]

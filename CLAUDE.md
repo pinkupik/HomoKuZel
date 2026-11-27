@@ -40,9 +40,9 @@ Pure logic (no egui; unit-tested):
 |---|---|
 | `main.rs` | Dispatches the parsed CLI command, then launches the eframe window |
 | `cli.rs` | `parse_args` → `Command`, and the headless `run_export` |
-| `geometry.rs` | `transform_point`, `WorldExtent` (bbox ops), `CanvasTransform` (world ↔ canvas pixels) |
-| `homography.rs` | `solve_homography`: normalized DLT, smallest eigenvector of AᵀA, per-point reprojection errors |
-| `calibration.rs` | `calibrate(points, image_size) -> Calibration` (fit, H⁻¹, image extent). **Single entry point** for both GUI and CLI |
+| `geometry.rs` | `transform_point`, `ForwardProjection` (a homography restricted to in front of the camera; horizon clipping), `WorldExtent`, `CanvasTransform` (world ↔ canvas pixels) |
+| `homography.rs` | `solve_homography` (normalized DLT, smallest eigenvector of AᵀA), `rms_without_each` (outlier hint) |
+| `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
 | `project.rs` | Serde project format, legacy migration, `resolve_image_path` / `portable_image_path` |
 
@@ -50,13 +50,17 @@ GUI (`src/app/`):
 
 | File | Role |
 |---|---|
-| `mod.rs` | `HomoKuzelApp`, `RenderSettings`, `ActiveTab`, `Action`. File/tab/project operations, `perform`, `recompute_dirty`, the frame layout |
+| `mod.rs` | `HomoKuzelApp`, `RenderSettings`, `ActiveTab`, `Action`. Tab management, `perform`, `recompute_dirty`, the frame layout, `App::save` |
+| `file_ops.rs` | Open, save, load and export flows, plus dialog start directories |
+| `preferences.rs` | Per-user `Preferences` (grid toggles, last directory) persisted through eframe storage |
+| `shortcuts.rs` | One table mapping keys → `Action`, used for both input handling and tooltips |
+| `overlay.rs` | `WorldView` (screen ↔ world metres), adaptive grid, axes, cursor coordinate readout |
 | `image_tab.rs` | `ImageTab` state: image, points, calibration, preview. `from_record` / `to_record`, `open_image` vs `attach_image`, `recompute` |
 | `image_view.rs` | Photo panel (markers, drag/click handling), point-entry `Modal`, points table, preview panel |
 | `merge_view.rs` | `MergedMap` state, `render_layers`, map view, layer list and adjustment editor |
 | `toolbar.rs` | Top panel: buttons, px/m and margin, tab bar, status line. Returns `Action`s |
 | `viewport.rs` | `ImageViewport` (zoom about cursor, pan) and `ViewFrame` (screen ↔ texture mapping). Used by every image view |
-| `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform` |
+| `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform`. `show()` = view + pan + optional overlay |
 | `dialogs.rs` | rfd dialogs, `IMAGE_EXTENSIONS` (must match the `image` crate features in Cargo.toml), default file names |
 | `status.rs`, `theme.rs`, `assets.rs` | Typed status messages, colours and error thresholds, embedded logo and texture upload |
 
@@ -65,13 +69,15 @@ GUI (`src/app/`):
 All transforms are `nalgebra::Matrix3<f64>`, applied with `geometry::transform_point`, which does the homogeneous divide.
 
 1. **Image pixel `(u, v)`**: source photo at full resolution, origin at the top-left, v pointing down. Stored as `PointRecord.pixel_u/v`.
-2. **Layer-local world `(X, Y)` metres**: defined by the typed reference coordinates. `+Y` is "up". `Calibration.fit.h_img_to_world` maps 1 → 2, and `Calibration.h_world_to_img` maps 2 → 1.
+2. **Layer-local world `(X, Y)` metres**: defined by the typed reference coordinates. `+Y` is "up". `Calibration.img_to_world` maps 1 → 2 and `Calibration.world_to_img` maps 2 → 1. Both are `ForwardProjection`s, which return `None` for points behind the camera or beyond the horizon. Use them, not raw matrices, for anything that could leave the reference area.
 3. **Global world metres**: the merged-map frame. `warp::layer_adjustment_matrix(image_extent, adj)` maps local → global (scale and rotation about the extent centre, then offset). The default adjustment is the identity.
 4. **Canvas pixel**: `CanvasTransform { extent (margin included), pixels_per_meter, width, height }`, with `world_to_canvas` and `canvas_to_world_matrix`. **Y is flipped.** `CanvasTransform::fit` lowers the ppm when the canvas would exceed the cap (`PREVIEW_MAX_CANVAS_DIM` = 3000, `EXPORT_MAX_CANVAS_DIM` = 8000). Always use the returned transform, never the requested ppm.
 
-The renderer inverse-maps each canvas pixel with `h_world_to_img · adjustment⁻¹ · canvas_to_world`, then takes a bilinear sample and composites with "over" in tab order. It is parallel over rows (rayon `par_chunks_mut`).
+The renderer inverse-maps each canvas pixel with `world_to_img.after_affine(adjustment⁻¹ · canvas_to_world)`, skips behind-camera samples, then takes a bilinear sample and composites with "over" in tab order. It is parallel over rows (rayon `par_chunks_mut`).
 
-**Screen → world** (for cursor readouts and cone placement): `ViewFrame::screen_to_texture` gives canvas pixels, then `MapPreview.canvas` gives world metres.
+**Horizon handling:** a homography sends the image's horizon line to infinity. Without clipping, sky pixels project to mirrored "ground" and blow up extents. `calibrate` therefore clips the image outline at the horizon (`ForwardProjection::clip_to_front`) and intersects the visible ground with the reference-point bbox grown by `max_range_m`, which is a project setting.
+
+**Screen → world** (for cursor readouts and cone placement): `overlay::WorldView { frame, canvas }` provides `screen_to_world` / `world_to_screen`.
 
 ## GUI architecture
 
@@ -107,17 +113,16 @@ The renderer inverse-maps each canvas pixel with `h_world_to_img · adjustment�
 
 ## Known limitations
 
-- `compute_extent` projects the image corners. If a corner is at or beyond the horizon (oblique photos), the extent explodes and the canvas gets clamped to a tiny ppm. Planned for phase 2.
-- No RANSAC. The per-point error colours (green < 5 cm, yellow < 20 cm, red otherwise) are the only outlier hint.
+- No RANSAC. Outlier hints are the per-point error colours (green < 5 cm, yellow < 20 cm, red otherwise) and the "RMS w/o" column. That column needs 6+ points, and the value far *below* the others marks the bad point. A raw leave-one-out error is deliberately **not** used: it inflates at high-leverage corner points and blames the wrong point (a test covers this).
 - EXIF orientation is ignored, consistently in the GUI and the CLI, so pixel coordinates refer to the raw stored orientation.
 - `image` 0.25 decodes JPEGs very slightly differently from 0.24 (≤ 3/255 per channel). Outputs from older versions won't be byte-identical.
-- The app is built with eframe's `persistence` feature, which only stores egui's UI memory. There are no app settings yet.
+- Oblique photos that see to the horizon render out to `max_range_m` (default 100 m). That is correct, but the area far from the reference points is mostly stretched pixels. Lower the range to trim it.
 
 ## Roadmap
 
-- **Phase 2 (UX):** grid, axes and cursor world-coordinate readout in the birdseye and merge views; keyboard shortcuts (Ctrl+O/S); persisted app settings (last directory, grid toggle); a robust extent for oblique photos; RANSAC or outlier hints.
+- Phase 2 is done: horizon-aware calibration and rendering, range limit, view grid and cursor readout, outlier hint, shortcuts (Ctrl+O/S/Shift+S/L/E/T), persisted preferences.
 - **Phase 3, cone placement tab:** a new `ActiveTab` variant over the merged map. Clicking places a cone, and cones export to a JSON of world XY for the simulator. **The user will provide the target JSON schema; don't invent one.** Notes:
   - Store cones in global world metres, not pixels, so they survive ppm, margin and adjustment changes.
-  - Draw them each frame with the painter (world → canvas → `ViewFrame::texture_to_screen`). Don't bake them into the texture.
+  - Draw them each frame with the painter via `overlay::WorldView::world_to_screen`. Place them with `screen_to_world`. Don't bake them into the texture.
   - Persist them in the project JSON as a new defaulted field. Export the simulator JSON separately.
   - Likely needs: cone type/colour, select/drag/delete, undo, and an export origin/axes option.

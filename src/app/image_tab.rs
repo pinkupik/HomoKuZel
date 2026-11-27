@@ -156,6 +156,17 @@ impl ImageTab {
         self.calibration.as_ref()?.fit.reproj_errors.get(point_index).copied()
     }
 
+    /// Fit RMS of the other points if this one were removed.
+    pub fn rms_without(&self, point_index: usize) -> Option<f64> {
+        *self.calibration.as_ref()?.rms_without_each.get(point_index)?
+    }
+
+    /// World coordinates of an image pixel, if calibrated and the pixel shows
+    /// ground in front of the camera.
+    pub fn pixel_to_world(&self, pixel: (f64, f64)) -> Option<(f64, f64)> {
+        self.calibration.as_ref()?.img_to_world.apply(pixel)
+    }
+
     pub fn add_point(&mut self, pixel: (f64, f64), world: (f64, f64)) {
         self.points.push(PointRecord {
             label: format!("{POINT_LABEL_PREFIX}{}", next_point_number(&self.points)),
@@ -203,7 +214,7 @@ impl ImageTab {
         let Some(image) = &self.image else {
             return Status::info("Load an image to begin.");
         };
-        match calibration::calibrate(&self.points, image.pixels.dimensions()) {
+        match calibration::calibrate(&self.points, image.pixels.dimensions(), settings.max_range_m) {
             Ok(calibration) => self.calibration = Some(calibration),
             Err(e) => return Status::error(e.to_string()),
         }

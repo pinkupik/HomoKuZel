@@ -4,10 +4,80 @@
 
 use nalgebra::{Matrix3, Vector3};
 
+/// Points whose homogeneous depth is below this fraction of the reference
+/// depth are treated as on (or beyond) the horizon: ~1e6x farther away than
+/// the calibration data, i.e. numerically meaningless.
+const MIN_RELATIVE_DEPTH: f64 = 1e-6;
+
 /// Applies a 3x3 projective transform to a 2D point (homogeneous divide included).
 pub fn transform_point(m: &Matrix3<f64>, (x, y): (f64, f64)) -> (f64, f64) {
     let p = m * Vector3::new(x, y, 1.0);
     (p.x / p.z, p.y / p.z)
+}
+
+/// A homography restricted to the side of its vanishing line that contains
+/// the calibration data ("in front of the camera").
+///
+/// A homography is only defined up to scale, including sign, so the
+/// homogeneous depth `z` has no fixed sign. Points where `z` has the opposite
+/// sign to the reference lie behind the camera / above the horizon and divide
+/// out to mirrored, meaningless coordinates; [`Self::apply`] rejects them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForwardProjection {
+    matrix: Matrix3<f64>,
+    /// Sign that makes the reference depth positive.
+    sign: f64,
+    /// Smallest accepted signed depth.
+    min_depth: f64,
+}
+
+impl ForwardProjection {
+    /// `reference` must be a point known to be in front (e.g. the centroid of
+    /// the calibration points in the source space of `matrix`).
+    pub fn new(matrix: Matrix3<f64>, reference: (f64, f64)) -> Self {
+        let depth = Self::depth_of(&matrix, reference);
+        Self { matrix, sign: depth.signum(), min_depth: depth.abs() * MIN_RELATIVE_DEPTH }
+    }
+
+    fn depth_of(matrix: &Matrix3<f64>, (x, y): (f64, f64)) -> f64 {
+        (matrix * Vector3::new(x, y, 1.0)).z
+    }
+
+    /// Signed depth of `p`: positive in front, zero on the horizon.
+    pub fn depth(&self, p: (f64, f64)) -> f64 {
+        Self::depth_of(&self.matrix, p) * self.sign - self.min_depth
+    }
+
+    /// Maps `p`, or `None` if it lies behind the camera / beyond the horizon.
+    pub fn apply(&self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+        let p = self.matrix * Vector3::new(x, y, 1.0);
+        (p.z * self.sign >= self.min_depth).then(|| (p.x / p.z, p.y / p.z))
+    }
+
+    /// `self ∘ affine`: first applies `affine` (whose last row must be
+    /// `[0, 0, 1]`, so it never changes depth sign), then this projection.
+    pub fn after_affine(&self, affine: &Matrix3<f64>) -> Self {
+        debug_assert!(affine.row(2) == Matrix3::identity().row(2), "not an affine matrix");
+        Self { matrix: self.matrix * affine, ..*self }
+    }
+
+    /// Clips a convex polygon (in source space) to the in-front half-plane
+    /// (Sutherland–Hodgman against the single line `depth == 0`).
+    pub fn clip_to_front(&self, polygon: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let mut clipped = Vec::with_capacity(polygon.len() + 1);
+        for (i, &current) in polygon.iter().enumerate() {
+            let next = polygon[(i + 1) % polygon.len()];
+            let (d_cur, d_next) = (self.depth(current), self.depth(next));
+            if d_cur >= 0.0 {
+                clipped.push(current);
+            }
+            if (d_cur >= 0.0) != (d_next >= 0.0) {
+                let t = d_cur / (d_cur - d_next);
+                clipped.push((current.0 + t * (next.0 - current.0), current.1 + t * (next.1 - current.1)));
+            }
+        }
+        clipped
+    }
 }
 
 /// Axis-aligned bounding box in world metres.
@@ -66,6 +136,17 @@ impl WorldExtent {
         }
     }
 
+    /// Overlap of two extents, or `None` if they are disjoint.
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        let overlap = Self {
+            x_min: self.x_min.max(other.x_min),
+            x_max: self.x_max.min(other.x_max),
+            y_min: self.y_min.max(other.y_min),
+            y_max: self.y_max.min(other.y_max),
+        };
+        (overlap.x_min <= overlap.x_max && overlap.y_min <= overlap.y_max).then_some(overlap)
+    }
+
     /// Bounding box of this extent after a (possibly rotating) transform.
     pub fn transformed(&self, m: &Matrix3<f64>) -> Self {
         Self::from_points(self.corners().map(|c| transform_point(m, c))).expect("an extent always has four corners")
@@ -121,6 +202,10 @@ impl CanvasTransform {
     pub fn world_to_canvas(&self, (x, y): (f64, f64)) -> (f64, f64) {
         ((x - self.extent.x_min) * self.pixels_per_meter, (self.extent.y_max - y) * self.pixels_per_meter)
     }
+
+    pub fn canvas_to_world(&self, (cx, cy): (f64, f64)) -> (f64, f64) {
+        (self.extent.x_min + cx / self.pixels_per_meter, self.extent.y_max - cy / self.pixels_per_meter)
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +239,71 @@ mod tests {
         assert_eq!(canvas.width, 1000);
         assert_eq!(canvas.height, 500);
         assert!((canvas.pixels_per_meter - 25.0).abs() < EPS);
+    }
+
+    #[test]
+    fn canvas_point_roundtrip() {
+        let canvas = CanvasTransform::fit(extent(), 25.0, 10_000);
+        let world = (-3.3, 7.1);
+        let back = canvas.canvas_to_world(canvas.world_to_canvas(world));
+        assert!((back.0 - world.0).abs() < EPS && (back.1 - world.1).abs() < EPS);
+    }
+
+    /// Horizon at v = 300: depth `3 - 0.01 v` is negative below it, where the
+    /// reference point lives, so "front" is v > 300.
+    fn horizon_projection() -> ForwardProjection {
+        #[rustfmt::skip]
+        let m = Matrix3::new(
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, -0.01, 3.0,
+        );
+        ForwardProjection::new(m, (320.0, 450.0))
+    }
+
+    #[test]
+    fn forward_projection_rejects_points_beyond_the_horizon() {
+        let proj = horizon_projection();
+        assert!(proj.apply((320.0, 450.0)).is_some());
+        assert!(proj.apply((320.0, 100.0)).is_none());
+        assert!(proj.apply((320.0, 300.0)).is_none());
+    }
+
+    #[test]
+    fn clipping_keeps_only_the_front_part_of_the_image() {
+        let proj = horizon_projection();
+        let image = [(0.0, 0.0), (640.0, 0.0), (640.0, 480.0), (0.0, 480.0)];
+        let clipped = proj.clip_to_front(&image);
+        assert_eq!(clipped.len(), 4);
+        for p in &clipped {
+            assert!(p.1 >= 300.0 - 1e-6, "vertex {p:?} beyond horizon");
+            assert!(proj.apply(*p).is_some(), "clipped vertex {p:?} must stay projectable");
+        }
+        // Entirely in front: unchanged.
+        let lower = [(0.0, 400.0), (640.0, 400.0), (640.0, 480.0), (0.0, 480.0)];
+        assert_eq!(proj.clip_to_front(&lower), lower.to_vec());
+    }
+
+    #[test]
+    fn after_affine_composes_in_order() {
+        let proj = horizon_projection();
+        #[rustfmt::skip]
+        let shift = Matrix3::new(
+            1.0, 0.0, 5.0,
+            0.0, 1.0, 7.0,
+            0.0, 0.0, 1.0,
+        );
+        let (a, b) = (proj.after_affine(&shift).apply((315.0, 443.0)).unwrap(), proj.apply((320.0, 450.0)).unwrap());
+        assert!((a.0 - b.0).abs() < EPS && (a.1 - b.1).abs() < EPS, "{a:?} != {b:?}");
+    }
+
+    #[test]
+    fn extent_intersection() {
+        let a = WorldExtent { x_min: 0.0, x_max: 10.0, y_min: 0.0, y_max: 10.0 };
+        let b = WorldExtent { x_min: 5.0, x_max: 20.0, y_min: -5.0, y_max: 5.0 };
+        assert_eq!(a.intersect(&b), Some(WorldExtent { x_min: 5.0, x_max: 10.0, y_min: 0.0, y_max: 5.0 }));
+        let far = WorldExtent { x_min: 50.0, x_max: 60.0, y_min: 0.0, y_max: 1.0 };
+        assert_eq!(a.intersect(&far), None);
     }
 
     #[test]

@@ -58,6 +58,14 @@ cargo build --release
 - **Drag** an existing marker to reposition it
 - **Right-click** a marker to delete it
 - **Fit** button resets the view
+- Map views show a metric grid, the world axes and the cursor's world coordinates (toggle **View grid**)
+- Shortcuts: Ctrl+O open image, Ctrl+T add image tab, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+L load project, Ctrl+E export
+
+### Accuracy hints
+
+- **Error**: per-point reprojection error (green < 5 cm, yellow < 20 cm, red beyond).
+- **RMS w/o** (6+ points): fit error of the other points if this one is removed. A value much lower than the rest marks the likely mistyped or misclicked point.
+- **range (m)**: how far beyond its reference points each photo is rendered. This bounds oblique photos that see to the horizon.
 
 ## Project files
 

@@ -9,6 +9,8 @@ use crate::homography::Correspondence;
 
 pub const DEFAULT_PIXELS_PER_METER: f64 = 25.0;
 pub const DEFAULT_MARGIN_M: f64 = 4.0;
+/// How far beyond its reference points a photo is rendered by default.
+pub const DEFAULT_MAX_RANGE_M: f64 = 100.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PointRecord {
@@ -74,6 +76,9 @@ fn default_ppm() -> f64 {
 fn default_margin() -> f64 {
     DEFAULT_MARGIN_M
 }
+fn default_max_range() -> f64 {
+    DEFAULT_MAX_RANGE_M
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -83,6 +88,10 @@ pub struct Project {
     pub pixels_per_meter: f64,
     #[serde(default = "default_margin")]
     pub margin_m: f64,
+    /// Each photo is rendered at most this far (metres) beyond the bounding
+    /// box of its reference points.
+    #[serde(default = "default_max_range")]
+    pub max_range_m: f64,
 
     // Legacy single-image fields (for backward compatibility)
     #[serde(default)]
@@ -173,6 +182,7 @@ mod tests {
         assert_eq!(project.tabs[0].points.len(), 1);
         assert_eq!(project.pixels_per_meter, DEFAULT_PIXELS_PER_METER);
         assert_eq!(project.margin_m, DEFAULT_MARGIN_M);
+        assert_eq!(project.max_range_m, DEFAULT_MAX_RANGE_M);
         assert!(project.tabs[0].adjustment.enabled);
         std::fs::remove_dir_all(dir).ok();
     }

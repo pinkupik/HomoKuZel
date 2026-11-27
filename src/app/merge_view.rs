@@ -60,7 +60,7 @@ pub fn enabled_calibrated_count(tabs: &[ImageTab]) -> usize {
     tabs.iter().filter(|t| t.is_calibrated() && t.adjustment.enabled).count()
 }
 
-pub fn map_view(ui: &mut egui::Ui, merged: &mut MergedMap) {
+pub fn map_view(ui: &mut egui::Ui, merged: &mut MergedMap, show_grid: bool) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Merged Map").strong());
         if let Some(preview) = &merged.preview {
@@ -86,10 +86,7 @@ pub fn map_view(ui: &mut egui::Ui, merged: &mut MergedMap) {
         });
         return;
     };
-    let frame = merged.viewport.show(ui, &preview.texture, theme::MAP_BACKGROUND);
-    if frame.response.dragged() {
-        merged.viewport.pan_by(frame.response.drag_delta());
-    }
+    preview.show(ui, &mut merged.viewport, show_grid);
 }
 
 /// Side panel: layer list and alignment of the selected layer. Returns

@@ -10,7 +10,7 @@ use nalgebra::Matrix3;
 use rayon::prelude::*;
 
 use crate::calibration::Calibration;
-use crate::geometry::{transform_point, CanvasTransform, WorldExtent};
+use crate::geometry::{CanvasTransform, ForwardProjection, WorldExtent};
 use crate::project::LayerAdjustment;
 
 /// Canvas size cap for interactive previews (keeps re-rendering responsive).
@@ -48,13 +48,6 @@ pub struct RenderedMap {
     pub canvas: CanvasTransform,
 }
 
-/// World-space bounding box of the whole image, found by projecting its four
-/// corners through `h_img_to_world`.
-pub fn compute_extent((width, height): (u32, u32), h_img_to_world: &Matrix3<f64>) -> WorldExtent {
-    let image_rect = WorldExtent { x_min: 0.0, x_max: width as f64, y_min: 0.0, y_max: height as f64 };
-    image_rect.transformed(h_img_to_world)
-}
-
 /// Similarity transform (layer-local world -> global world) for a layer's
 /// manual alignment: scale and rotate about the centre of `extent`, then offset.
 pub fn layer_adjustment_matrix(extent: &WorldExtent, adj: &LayerAdjustment) -> Matrix3<f64> {
@@ -77,7 +70,7 @@ pub fn layer_adjustment_matrix(extent: &WorldExtent, adj: &LayerAdjustment) -> M
 /// Precomputed per-layer sampling state for the render loop.
 struct LayerSampler<'a> {
     src: &'a RgbaImage,
-    canvas_to_img: Matrix3<f64>,
+    canvas_to_img: ForwardProjection,
     opacity: f64,
 }
 
@@ -107,7 +100,7 @@ pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Rend
             let world_to_local = adjustment.try_inverse().unwrap_or_else(Matrix3::identity);
             LayerSampler {
                 src: l.src,
-                canvas_to_img: l.calibration.h_world_to_img * world_to_local * canvas_to_world,
+                canvas_to_img: l.calibration.world_to_img.after_affine(&(world_to_local * canvas_to_world)),
                 opacity: f64::from(l.adjustment.opacity.clamp(0.0, 1.0)),
             }
         })
@@ -132,7 +125,7 @@ fn composite_pixel(samplers: &[LayerSampler<'_>], canvas_px: (f64, f64)) -> Rgba
     let mut dst_a = 0.0f64;
 
     for sampler in samplers {
-        let (u, v) = transform_point(&sampler.canvas_to_img, canvas_px);
+        let Some((u, v)) = sampler.canvas_to_img.apply(canvas_px) else { continue };
         let Some(color) = bilinear_sample(sampler.src, u, v) else { continue };
         let src_a = f64::from(color.0[3]) / 255.0 * sampler.opacity;
         if src_a <= 0.0 {
@@ -237,9 +230,11 @@ fn blend_pixel(image: &mut RgbaImage, x: u32, y: u32, color: Rgba<u8>) {
 mod tests {
     use super::*;
     use crate::calibration::calibrate;
+    use crate::geometry::transform_point;
     use crate::project::PointRecord;
 
     const EPS: f64 = 1e-6;
+    const NO_RANGE_LIMIT: f64 = f64::INFINITY;
 
     fn extent() -> WorldExtent {
         WorldExtent { x_min: 0.0, x_max: 10.0, y_min: 0.0, y_max: 20.0 }
@@ -279,7 +274,7 @@ mod tests {
         let point =
             |u: f64, v: f64| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: -v };
         let points = [point(0.0, 0.0), point(19.0, 0.0), point(19.0, 9.0), point(0.0, 9.0)];
-        let calibration = calibrate(&points, src.dimensions()).unwrap();
+        let calibration = calibrate(&points, src.dimensions(), NO_RANGE_LIMIT).unwrap();
         let layer = MapLayer { src: &src, calibration: &calibration, adjustment: LayerAdjustment::default() };
         let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };
 
@@ -300,7 +295,7 @@ mod tests {
             .iter()
             .map(|&(u, v)| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: v })
             .collect();
-        let calibration = calibrate(&points, src.dimensions()).unwrap();
+        let calibration = calibrate(&points, src.dimensions(), NO_RANGE_LIMIT).unwrap();
         let adjustment = LayerAdjustment { enabled: false, ..LayerAdjustment::default() };
         let layer = MapLayer { src: &src, calibration: &calibration, adjustment };
         let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };

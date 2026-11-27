@@ -4,6 +4,7 @@
 use egui::{Align2, DragValue, FontId, Id, Pos2, RichText, TextureHandle, Vec2};
 
 use super::image_tab::{ImageTab, PendingPoint};
+use super::overlay;
 use super::theme;
 use super::viewport::ViewFrame;
 use super::Action;
@@ -21,6 +22,21 @@ const POINTS_TABLE_MAX_HEIGHT: f32 = 220.0;
 const LABEL_FIELD_WIDTH: f32 = 40.0;
 const COORD_FIELD_WIDTH: f32 = 100.0;
 const WORLD_DRAG_SPEED: f64 = 0.02;
+/// Column headers of the points table with their tooltips.
+const POINTS_TABLE_COLUMNS: &[(&str, &str)] = &[
+    ("Label", ""),
+    ("Pixel u,v", ""),
+    ("World X", ""),
+    ("World Y", ""),
+    ("Error", "Distance between the typed position and where the fit maps this pixel."),
+    (
+        "RMS w/o",
+        "Fit error of the remaining points if this one is removed.\n\
+         When one value is much lower than the others, that point is\n\
+         probably mistyped or misclicked. Needs 6+ points.",
+    ),
+    ("", ""),
+];
 
 const EMPTY_LOGO_SIZE: f32 = 180.0;
 const EMPTY_TITLE_SIZE: f32 = 26.0;
@@ -42,6 +58,7 @@ pub fn photo_panel(ui: &mut egui::Ui, tab: &mut ImageTab, logo: Option<&TextureH
     };
     let frame = tab.photo_view.show(ui, &image.texture, theme::PHOTO_BACKGROUND);
     draw_markers(ui, tab, &frame);
+    draw_photo_cursor_readout(ui, tab, &frame);
     handle_photo_input(tab, &frame);
     None
 }
@@ -97,6 +114,14 @@ fn draw_markers(ui: &egui::Ui, tab: &ImageTab, frame: &ViewFrame) {
             FontId::proportional(MARKER_LABEL_FONT_SIZE),
             color,
         );
+    }
+}
+
+/// Shows the world position under the cursor once the photo is calibrated.
+fn draw_photo_cursor_readout(ui: &egui::Ui, tab: &ImageTab, frame: &ViewFrame) {
+    let Some(pos) = frame.response.hover_pos() else { return };
+    if let Some(world) = tab.pixel_to_world(frame.screen_to_texture(pos)) {
+        overlay::draw_cursor_readout(&ui.painter_at(frame.rect), frame.rect, world);
     }
 }
 
@@ -205,14 +230,18 @@ pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab) {
         }
     });
 
-    let errors: Vec<Option<f64>> = (0..tab.points.len()).map(|i| tab.reprojection_error(i)).collect();
+    let errors: Vec<(Option<f64>, Option<f64>)> =
+        (0..tab.points.len()).map(|i| (tab.reprojection_error(i), tab.rms_without(i))).collect();
     let mut changed = false;
     let mut to_delete = None;
 
     egui::ScrollArea::vertical().max_height(POINTS_TABLE_MAX_HEIGHT).show(ui, |ui| {
-        egui::Grid::new("points_table").striped(true).num_columns(6).show(ui, |ui| {
-            for header in ["Label", "Pixel u,v", "World X", "World Y", "Error", ""] {
-                ui.strong(header);
+        egui::Grid::new("points_table").striped(true).num_columns(7).show(ui, |ui| {
+            for (header, hint) in POINTS_TABLE_COLUMNS {
+                let label = ui.strong(*header);
+                if !hint.is_empty() {
+                    label.on_hover_text(*hint);
+                }
             }
             ui.end_row();
 
@@ -221,10 +250,9 @@ pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab) {
                 ui.label(format!("{:.1}, {:.1}", p.pixel_u, p.pixel_v));
                 changed |= ui.add(DragValue::new(&mut p.world_x).speed(WORLD_DRAG_SPEED)).changed();
                 changed |= ui.add(DragValue::new(&mut p.world_y).speed(WORLD_DRAG_SPEED)).changed();
-                match errors[i] {
-                    Some(e) => ui.colored_label(theme::reprojection_error_color(e), format!("{:.1} cm", e * 100.0)),
-                    None => ui.label("—"),
-                };
+                let (fit_error, rms_without) = errors[i];
+                error_cell(ui, fit_error);
+                error_cell(ui, rms_without);
                 if ui.small_button("Delete").clicked() {
                     to_delete = Some(i);
                 }
@@ -241,8 +269,15 @@ pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab) {
     }
 }
 
+fn error_cell(ui: &mut egui::Ui, error_m: Option<f64>) {
+    match error_m {
+        Some(e) => ui.colored_label(theme::reprojection_error_color(e), format!("{:.1} cm", e * 100.0)),
+        None => ui.label("—"),
+    };
+}
+
 /// The tab's rectified output.
-pub fn preview_panel(ui: &mut egui::Ui, tab: &mut ImageTab) {
+pub fn preview_panel(ui: &mut egui::Ui, tab: &mut ImageTab, show_grid: bool) {
     ui.horizontal(|ui| {
         ui.label("Live birdseye preview (scroll to zoom, drag to pan)");
         if ui.button("Fit").clicked() {
@@ -254,8 +289,5 @@ pub fn preview_panel(ui: &mut egui::Ui, tab: &mut ImageTab) {
         ui.centered_and_justified(|ui| ui.label(format!("Add >= {MIN_POINTS} points to compute the homography.")));
         return;
     };
-    let frame = tab.preview_view.show(ui, &preview.texture, theme::MAP_BACKGROUND);
-    if frame.response.dragged() {
-        tab.preview_view.pan_by(frame.response.drag_delta());
-    }
+    preview.show(ui, &mut tab.preview_view, show_grid);
 }
