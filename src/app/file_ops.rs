@@ -168,6 +168,7 @@ impl HomoKuzelApp {
         }
         // Whatever was pending or undoable referred to the previous session.
         self.confirmation = None;
+        self.cancel_auto_align();
         self.reset_alignment_history();
         Ok(warnings)
     }
