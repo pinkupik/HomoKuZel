@@ -152,7 +152,9 @@ pub struct TrackEditor {
     /// or [`Self::clear`] so history and gestures stay consistent.
     layout: TrackLayout,
     history: History<TrackLayout>,
-    pub tool: TrackTool,
+    /// Private: changing it goes through [`Self::set_tool`], which drops a
+    /// selection that only the Select tool shows and acts on.
+    tool: TrackTool,
     gesture: Option<Gesture>,
     /// Selected cone indices, sorted. Cleared whenever cones are removed or
     /// reordered, so they never point at the wrong cones.
@@ -202,6 +204,18 @@ impl TrackEditor {
     pub fn order_boundaries(&mut self) {
         self.layout.order_boundaries();
         self.forget_indices();
+    }
+
+    pub fn set_tool(&mut self, tool: TrackTool) {
+        if tool == self.tool {
+            return;
+        }
+        self.tool = tool;
+        self.gesture = None;
+        self.rubber_band = None;
+        if tool != TrackTool::Select {
+            self.selection.clear();
+        }
     }
 
     /// Drops everything holding cone indices (selection, gestures); call
@@ -351,15 +365,13 @@ impl TrackEditor {
             TrackTool::Line(which) => Some(Gesture::DrawLine { which, from: self.snapped(view, origin) }),
             TrackTool::Select => {
                 let grabbed = world(view, origin);
+                let additive = view.frame.response.ctx.input(|i| i.modifiers.shift);
                 match self.cone_at(view, origin) {
                     Some(i) => {
-                        if !self.selection.contains(&i) {
-                            self.selection = vec![i];
-                        }
+                        self.select_for_move(i, additive);
                         Some(Gesture::MoveSelection { last: grabbed })
                     }
                     None => {
-                        let additive = view.frame.response.ctx.input(|i| i.modifiers.shift);
                         self.rubber_band = Some([grabbed, grabbed]);
                         Some(Gesture::SelectBox { from: grabbed, additive })
                     }
@@ -414,6 +426,16 @@ impl TrackEditor {
             TrackTool::Line(_) => {}
             TrackTool::Select => self.click_select(self.cone_at(view, pos), additive),
             TrackTool::Measure => self.measurement = None,
+        }
+    }
+
+    /// Pressing cone `index` to drag: a selected cone moves the whole
+    /// selection; an unselected one joins it with Shift, else replaces it.
+    fn select_for_move(&mut self, index: usize, additive: bool) {
+        match (self.selection.binary_search(&index), additive) {
+            (Ok(_), _) => {}
+            (Err(at), true) => self.selection.insert(at, index),
+            (Err(_), false) => self.selection = vec![index],
         }
     }
 
@@ -502,7 +524,9 @@ impl TrackEditor {
             };
             ui.horizontal(|ui| {
                 color_swatch(ui, swatch);
-                ui.radio_value(&mut self.tool, tool, tool.label());
+                if ui.radio(self.tool == tool, tool.label()).clicked() {
+                    self.set_tool(tool);
+                }
             });
         }
         ui.weak(self.tool.hint());
@@ -590,7 +614,8 @@ impl TrackEditor {
         }
         let orderable = BOUNDARY_KINDS.iter().any(|&k| self.layout.count(k) >= MIN_ORDERABLE_CONES);
         let order = ui.add_enabled(orderable, egui::Button::new("Order cones along track")).on_hover_text(
-            "Sort each boundary's cones into driving order, starting next to the car (shortest closed loop)",
+            "Sort each boundary's cones into driving order, starting next to the car. Each boundary is treated \
+             as a closed loop (shortest one), so an unfinished boundary's two ends are joined.",
         );
         if order.clicked() {
             self.order_boundaries();
@@ -683,6 +708,28 @@ mod tests {
         assert_eq!(editor.selection, vec![1, 5], "shift-click on empty ground keeps it");
         editor.click_select(None, false);
         assert!(editor.selection.is_empty());
+    }
+
+    #[test]
+    fn pressing_a_cone_to_drag_extends_the_selection_with_shift() {
+        let mut editor = TrackEditor { selection: vec![2, 4], ..TrackEditor::default() };
+        editor.select_for_move(4, false);
+        assert_eq!(editor.selection, vec![2, 4], "a selected cone drags the whole selection");
+        editor.select_for_move(3, true);
+        assert_eq!(editor.selection, vec![2, 3, 4], "shift adds, kept sorted");
+        editor.select_for_move(7, false);
+        assert_eq!(editor.selection, vec![7], "plain press on another cone replaces");
+    }
+
+    #[test]
+    fn leaving_the_select_tool_drops_the_selection() {
+        let mut editor = TrackEditor::default();
+        editor.set_tool(TrackTool::Select);
+        editor.selection = vec![0, 1];
+        editor.set_tool(TrackTool::Select);
+        assert_eq!(editor.selection, vec![0, 1], "re-picking the same tool keeps it");
+        editor.set_tool(TrackTool::Measure);
+        assert!(editor.selection.is_empty(), "Delete under another tool can't remove hidden picks");
     }
 
     #[test]

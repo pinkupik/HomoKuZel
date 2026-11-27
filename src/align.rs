@@ -103,6 +103,12 @@ impl Similarity {
         m
     }
 
+    /// The similarity part of an affine matrix (its first column fixes
+    /// rotation and scale; the matrix is assumed to be a similarity).
+    pub fn from_matrix(m: &Matrix3<f64>) -> Self {
+        Self { a: m[(0, 0)], b: m[(1, 0)], tx: m[(0, 2)], ty: m[(1, 2)] }
+    }
+
     pub fn scale(&self) -> f64 {
         self.a.hypot(self.b)
     }
@@ -466,14 +472,61 @@ pub struct PairFit {
     pub correlation: f64,
 }
 
+/// Why [`register_pair`] found no fit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rejection {
+    /// Too little texture, or overlap left after shifting, to match on.
+    NoTexture,
+    /// The best fit implies a scale, rotation or shift that roughly right
+    /// calibrations rule out: a false match.
+    Implausible,
+}
+
 /// Registers `moving` onto `reference`, given as pyramids (finest level
 /// first) on the same grid.
-pub fn register_pair(reference: &[GrayImage], moving: &[GrayImage], search_radius_px: f64) -> Option<PairFit> {
-    let coarsest = usable_levels(reference, moving).checked_sub(1)?;
-    let cell_px = f64::powi(2.0, coarsest as i32);
-    let coarse_radius = (search_radius_px / cell_px).ceil();
+pub fn register_pair(
+    reference: &[GrayImage],
+    moving: &[GrayImage],
+    search_radius_px: f64,
+) -> Result<PairFit, Rejection> {
+    let coarsest = usable_levels(reference, moving).checked_sub(1).ok_or(Rejection::NoTexture)?;
+    let fit = estimate_pair(reference, moving, coarsest, search_radius_px).ok_or(Rejection::NoTexture)?;
+    let max_shift_px = coarse_reach_px(search_radius_px, coarsest);
+    let center = reference[0].overlap_bounds(&moving[0]).ok_or(Rejection::NoTexture)?.center();
+    if is_plausible(&fit.warp, center, max_shift_px) {
+        Ok(fit)
+    } else {
+        Err(Rejection::Implausible)
+    }
+}
 
-    let mut warp = coarse_shift(&LevelPair::new(&reference[coarsest], &moving[coarsest]), coarse_radius as i64)?;
+/// Coarse search radius (whole pixels of level `coarsest`) for a radius in
+/// finest-level pixels.
+fn coarse_radius(search_radius_px: f64, coarsest: usize) -> f64 {
+    (search_radius_px / level_cell_px(coarsest)).ceil()
+}
+
+/// Size of one pixel of pyramid level `level`, in finest-level pixels.
+fn level_cell_px(level: usize) -> f64 {
+    f64::powi(2.0, level as i32)
+}
+
+/// How far (finest-level pixels) a fit can legitimately be shifted: the
+/// coarse search's radius plus up to one coarse cell of refinement.
+fn coarse_reach_px(search_radius_px: f64, coarsest: usize) -> f64 {
+    (coarse_radius(search_radius_px, coarsest) + 1.0) * level_cell_px(coarsest)
+}
+
+/// Coarse shift search on level `coarsest`, then refinement on every finer
+/// level.
+fn estimate_pair(
+    reference: &[GrayImage],
+    moving: &[GrayImage],
+    coarsest: usize,
+    search_radius_px: f64,
+) -> Option<PairFit> {
+    let radius = coarse_radius(search_radius_px, coarsest) as i64;
+    let mut warp = coarse_shift(&LevelPair::new(&reference[coarsest], &moving[coarsest]), radius)?;
     let mut fit = None;
     for level in (0..=coarsest).rev() {
         if level != coarsest {
@@ -483,11 +536,7 @@ pub fn register_pair(reference: &[GrayImage], moving: &[GrayImage], search_radiu
         warp = refined.warp;
         fit = Some(refined);
     }
-    let fit = fit?;
-    // The coarse search reaches its radius plus up to one coarse cell.
-    let max_shift_px = (coarse_radius + 1.0) * cell_px;
-    let center = reference[0].overlap_bounds(&moving[0])?.center();
-    is_plausible(&fit.warp, center, max_shift_px).then_some(fit)
+    fit
 }
 
 /// A measured relation between two layers: moving `moving` by `correction`
@@ -661,12 +710,44 @@ pub struct AlignInput {
     pub anchor: usize,
 }
 
+/// What became of an overlapping pair of layers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PairOutcome {
+    /// Used for the alignment.
+    Matched {
+        correlation: f64,
+    },
+    Rejected(Rejection),
+    /// Correlating below [`MIN_CORRELATION`]: not trusted.
+    Weak {
+        correlation: f64,
+    },
+    /// Matched, but disagreeing with the other pairs (see [`solve_consistent`]).
+    Inconsistent {
+        correlation: f64,
+    },
+}
+
+impl PairOutcome {
+    pub fn is_matched(&self) -> bool {
+        matches!(self, Self::Matched { .. })
+    }
+
+    pub fn correlation(&self) -> Option<f64> {
+        match *self {
+            Self::Matched { correlation } | Self::Weak { correlation } | Self::Inconsistent { correlation } => {
+                Some(correlation)
+            }
+            Self::Rejected(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PairReport {
     pub reference: usize,
     pub moving: usize,
-    pub correlation: Option<f64>,
-    pub accepted: bool,
+    pub outcome: PairOutcome,
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +756,8 @@ pub struct AlignReport {
     /// or `None` if it couldn't be tied to the anchor.
     pub corrections: Vec<Option<Matrix3<f64>>>,
     pub pairs: Vec<PairReport>,
+    /// The layer that stayed fixed.
+    pub anchor: usize,
 }
 
 /// Registers every overlapping pair and solves for consistent corrections.
@@ -688,7 +771,7 @@ pub fn align(input: &AlignInput) -> AlignReport {
 
     let pixels_per_meter = input.canvas.pixels_per_meter;
     let search_radius_px = SEARCH_RADIUS_M * pixels_per_meter;
-    let fits: Vec<(usize, usize, Option<PairFit>)> = candidates
+    let fits: Vec<(usize, usize, Result<PairFit, Rejection>)> = candidates
         .par_iter()
         .map(|&(i, j)| (i, j, register_pair(&pyramids[i], &pyramids[j], search_radius_px)))
         .collect();
@@ -698,9 +781,13 @@ pub fn align(input: &AlignInput) -> AlignReport {
     let mut constraints = Vec::new();
     let mut pairs = Vec::new();
     for (i, j, fit) in fits {
-        let accepted = fit.is_some_and(|f| f.correlation >= MIN_CORRELATION);
-        pairs.push(PairReport { reference: i, moving: j, correlation: fit.map(|f| f.correlation), accepted });
-        let (Some(fit), true) = (fit, accepted) else { continue };
+        let outcome = match fit {
+            Err(rejection) => PairOutcome::Rejected(rejection),
+            Ok(fit) if fit.correlation < MIN_CORRELATION => PairOutcome::Weak { correlation: fit.correlation },
+            Ok(fit) => PairOutcome::Matched { correlation: fit.correlation },
+        };
+        pairs.push(PairReport { reference: i, moving: j, outcome });
+        let (Ok(fit), true) = (fit, outcome.is_matched()) else { continue };
         let overlap = input.layers[i].overlap_bounds(&input.layers[j]).and_then(|b| b.to_world(&input.canvas));
         let Some(overlap) = overlap else { continue };
         // Content of j at warp(x) belongs at x: move j by warp⁻¹, in world units.
@@ -716,11 +803,13 @@ pub fn align(input: &AlignInput) -> AlignReport {
     let max_residual_m = MAX_CONSTRAINT_RESIDUAL_PX / pixels_per_meter;
     let (corrections, dropped) = solve_consistent(n, input.anchor, constraints, max_residual_m);
     for pair in &mut pairs {
-        if dropped.iter().any(|c| (c.reference, c.moving) == (pair.reference, pair.moving)) {
-            pair.accepted = false;
+        if let (PairOutcome::Matched { correlation }, true) =
+            (pair.outcome, dropped.iter().any(|c| (c.reference, c.moving) == (pair.reference, pair.moving)))
+        {
+            pair.outcome = PairOutcome::Inconsistent { correlation };
         }
     }
-    AlignReport { corrections, pairs }
+    AlignReport { corrections, pairs, anchor: input.anchor }
 }
 
 #[cfg(test)]
@@ -846,7 +935,7 @@ mod tests {
 
         let input = prepare(&layers, 0, PX_PER_M).unwrap();
         let report = align(&input);
-        assert!(report.pairs.iter().all(|p| p.accepted), "{:?}", report.pairs);
+        assert!(report.pairs.iter().all(|p| p.outcome.is_matched()), "{:?}", report.pairs);
         let fixed = warp::corrected_adjustment(layers[1].pivot(), &wrong, &report.corrections[1].unwrap());
         let residual = warp::layer_adjustment_matrix(layers[1].pivot(), &fixed);
         // Back to (almost) the identity: within 5 cm and 0.1°.
@@ -902,7 +991,7 @@ mod tests {
     fn a_rotation_beyond_rough_calibration_is_not_matched() {
         let reference = image(&Similarity::IDENTITY, |x, _| x < 300.0, 1.0, 0.0);
         let moving = image(&rotation_scale(25.0, 1.0, 0.0, 0.0), |x, _| x > 100.0, 1.0, 0.0);
-        assert!(register_pair(&reference.pyramid(), &moving.pyramid(), 12.0).is_none());
+        assert!(register_pair(&reference.pyramid(), &moving.pyramid(), 12.0).is_err());
     }
 
     #[test]
@@ -982,6 +1071,6 @@ mod tests {
     fn featureless_overlap_is_rejected() {
         let flat =
             GrayImage { width: SIZE, height: SIZE, values: vec![100.0; SIZE * SIZE], valid: vec![true; SIZE * SIZE] };
-        assert!(register_pair(&flat.pyramid(), &flat.pyramid(), 8.0).is_none());
+        assert_eq!(register_pair(&flat.pyramid(), &flat.pyramid(), 8.0).unwrap_err(), Rejection::NoTexture);
     }
 }

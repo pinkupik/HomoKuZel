@@ -1,14 +1,16 @@
 //! Running automatic layer alignment in the background and applying it.
 
+use std::fmt;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use super::image_tab::ImageTab;
 use super::status::Status;
+use super::units;
 use super::HomoKuzelApp;
 use nalgebra::Matrix3;
 
-use crate::align::{self, AlignReport};
-use crate::geometry::WorldExtent;
+use crate::align::{self, AlignReport, PairOutcome, Rejection, Similarity};
+use crate::geometry::{transform_point, WorldExtent};
 use crate::project::LayerAdjustment;
 use crate::warp::{self, MapLayer};
 
@@ -131,49 +133,99 @@ impl HomoKuzelApp {
             return Status::warning("Auto-align result discarded: layers changed while it was running.");
         };
 
-        let mut moved = 0;
+        let mut moves = Vec::new();
         for (k, correction) in report.corrections.iter().enumerate() {
             // The anchor (identity) and unmatched layers stay exactly as they are.
             let Some(correction) = correction.filter(|c| *c != Matrix3::identity()) else { continue };
             let tab = &mut self.tabs[tab_indices[k]];
-            let corrected = warp::corrected_adjustment(layers[k].pivot, &tab.adjustment, &correction);
+            let pivot = layers[k].pivot;
+            let corrected = warp::corrected_adjustment(pivot, &tab.adjustment, &correction);
             if corrected != tab.adjustment {
+                moves.push((k, LayerMove::new(pivot, &tab.adjustment, &correction)));
                 tab.adjustment = corrected;
-                moved += 1;
             }
         }
         self.merged.dirty = true;
         let name = |k: usize| self.tabs[tab_indices[k]].name.as_str();
-        alignment_summary(report, moved, name)
+        alignment_summary(report, &moves, name)
     }
 }
 
-fn alignment_summary<'a>(report: &AlignReport, moved: usize, name: impl Fn(usize) -> &'a str) -> Status {
-    let matched: Vec<f64> = report.pairs.iter().filter(|p| p.accepted).filter_map(|p| p.correlation).collect();
-    let weakest = matched.iter().copied().reduce(f64::min);
-    let quality = weakest.map_or(String::new(), |c| format!(", weakest match {c:.2}"));
-    let layers = if moved == 1 { "layer" } else { "layers" };
-    let summary = format!(
-        "Auto-aligned {moved} {layers} ({}/{} overlapping pairs matched{quality})",
-        matched.len(),
-        report.pairs.len()
-    );
+/// How far auto-align moved one layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LayerMove {
+    /// Distance its pivot moved, metres.
+    shift_m: f64,
+    rotation_deg: f64,
+    scale: f64,
+}
 
-    let rejected: Vec<String> = report
+impl LayerMove {
+    fn new(pivot: (f64, f64), before: &LayerAdjustment, correction: &Matrix3<f64>) -> Self {
+        let placed = transform_point(&warp::layer_adjustment_matrix(pivot, before), pivot);
+        let moved = transform_point(correction, placed);
+        let similarity = Similarity::from_matrix(correction);
+        Self {
+            shift_m: (moved.0 - placed.0).hypot(moved.1 - placed.1),
+            rotation_deg: similarity.rotation_deg(),
+            scale: similarity.scale(),
+        }
+    }
+}
+
+impl fmt::Display for LayerMove {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scale_percent = (self.scale - 1.0) * PERCENT;
+        write!(f, "{}, {:+.2}°, scale {scale_percent:+.2} %", units::format_cm(self.shift_m), self.rotation_deg)
+    }
+}
+
+const PERCENT: f64 = 100.0;
+
+/// Why a pair wasn't used, for the status line.
+fn rejection_reason(outcome: PairOutcome) -> Option<String> {
+    match outcome {
+        PairOutcome::Matched { .. } => None,
+        PairOutcome::Rejected(Rejection::NoTexture) => Some("too little texture to match".to_string()),
+        PairOutcome::Rejected(Rejection::Implausible) => Some("implausible fit".to_string()),
+        PairOutcome::Weak { correlation } => Some(format!("weak match {correlation:.2}")),
+        PairOutcome::Inconsistent { .. } => Some("disagrees with the other pairs".to_string()),
+    }
+}
+
+/// The status after applying an alignment: which layer stayed fixed, how far
+/// each moved layer moved, and what couldn't be used and why.
+fn alignment_summary<'a>(
+    report: &AlignReport,
+    moves: &[(usize, LayerMove)],
+    name: impl Fn(usize) -> &'a str,
+) -> Status {
+    let matched: Vec<f64> =
+        report.pairs.iter().filter(|p| p.outcome.is_matched()).filter_map(|p| p.outcome.correlation()).collect();
+    let weakest = matched.iter().copied().reduce(f64::min).map_or(String::new(), |c| format!(", weakest {c:.2}"));
+    let pairs = format!("{}/{} overlapping pairs matched{weakest}", matched.len(), report.pairs.len());
+    let anchor = name(report.anchor);
+    let head = if moves.is_empty() {
+        format!("Auto-align moved nothing; \"{anchor}\" stays fixed ({pairs}).")
+    } else {
+        let moved: Vec<String> = moves.iter().map(|(k, m)| format!("\"{}\" {m}", name(*k))).collect();
+        format!("Auto-aligned to \"{anchor}\" ({pairs}): {}. Ctrl+Z to undo.", moved.join("; "))
+    };
+
+    let mut problems: Vec<String> = report
         .pairs
         .iter()
-        .filter(|p| !p.accepted)
-        .map(|p| format!("{} ↔ {}", name(p.reference), name(p.moving)))
+        .filter_map(|p| Some(format!("{} ↔ {}: {}", name(p.reference), name(p.moving), rejection_reason(p.outcome)?)))
         .collect();
     let unconnected: Vec<&str> =
         report.corrections.iter().enumerate().filter(|(_, c)| c.is_none()).map(|(k, _)| name(k)).collect();
-    match (rejected.is_empty(), unconnected.is_empty()) {
-        (true, true) => Status::success(format!("{summary}. Ctrl+Z to undo.")),
-        _ => Status::warning(format!(
-            "{summary}. No reliable match: {}. Not moved: {}.",
-            if rejected.is_empty() { "-".to_string() } else { rejected.join(", ") },
-            if unconnected.is_empty() { "-".to_string() } else { unconnected.join(", ") }
-        )),
+    if !unconnected.is_empty() {
+        problems.push(format!("not tied to \"{anchor}\", left alone: {}", unconnected.join(", ")));
+    }
+    if problems.is_empty() {
+        Status::success(head)
+    } else {
+        Status::warning(format!("{head} Not used: {}.", problems.join("; ")))
     }
 }
 
@@ -183,6 +235,7 @@ mod tests {
     use crate::align::PairReport;
     use crate::app::image_tab::LoadedImage;
     use crate::app::preferences::Preferences;
+    use crate::app::status::StatusKind;
     use crate::app::{assets, ActiveTab};
     use image::{Rgba, RgbaImage};
 
@@ -219,7 +272,8 @@ mod tests {
         let shift = Matrix3::new(1.0, 0.0, SHIFT_M, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
         AlignReport {
             corrections: vec![Some(Matrix3::identity()), Some(shift)],
-            pairs: vec![PairReport { reference: 0, moving: 1, correlation: Some(0.9), accepted: true }],
+            pairs: vec![PairReport { reference: 0, moving: 1, outcome: PairOutcome::Matched { correlation: 0.9 } }],
+            anchor: 0,
         }
     }
 
@@ -229,7 +283,8 @@ mod tests {
         let layers = snapshots(&app, &[1, 2]);
         app.close_tab(0);
 
-        app.apply_alignment(&layers, &shift_second_layer());
+        let status = app.apply_alignment(&layers, &shift_second_layer());
+        assert!(status.text.contains("50.0 cm"), "{}", status.text);
         assert_eq!(app.tabs[0].adjustment.offset_x, 0.0, "the anchor stays put");
         assert!((app.tabs[1].adjustment.offset_x - SHIFT_M).abs() < 1e-9, "the aligned tab moved");
     }
@@ -269,5 +324,47 @@ mod tests {
         std::fs::write(&path, r#"{ "tabs": [ { "name": "a" }, { "name": "b" } ] }"#).unwrap();
         app.load_project(&ctx, &path).unwrap();
         assert!(!app.auto_align_running());
+    }
+
+    fn report(outcomes: &[(usize, usize, PairOutcome)], corrections: Vec<Option<Matrix3<f64>>>) -> AlignReport {
+        let pairs = outcomes.iter().map(|&(reference, moving, outcome)| PairReport { reference, moving, outcome });
+        AlignReport { corrections, pairs: pairs.collect(), anchor: 0 }
+    }
+
+    const NAMES: [&str; 3] = ["A", "B", "C"];
+
+    #[test]
+    fn summary_names_the_anchor_and_how_far_each_layer_moved() {
+        let moved = LayerMove { shift_m: 0.42, rotation_deg: 1.3, scale: 1.004 };
+        let report = report(
+            &[(0, 1, PairOutcome::Matched { correlation: 0.82 })],
+            vec![Some(Matrix3::identity()), Some(Matrix3::identity())],
+        );
+        let status = alignment_summary(&report, &[(1, moved)], |k| NAMES[k]);
+        assert_eq!(status.kind, StatusKind::Success);
+        assert_eq!(
+            status.text,
+            "Auto-aligned to \"A\" (1/1 overlapping pairs matched, weakest 0.82): \"B\" 42.0 cm, +1.30°, scale +0.40 %. \
+             Ctrl+Z to undo."
+        );
+    }
+
+    #[test]
+    fn summary_says_why_pairs_were_not_used() {
+        let report = report(
+            &[
+                (0, 1, PairOutcome::Matched { correlation: 0.9 }),
+                (0, 2, PairOutcome::Weak { correlation: 0.21 }),
+                (1, 2, PairOutcome::Rejected(Rejection::Implausible)),
+            ],
+            vec![Some(Matrix3::identity()), Some(Matrix3::identity()), None],
+        );
+        let status = alignment_summary(&report, &[], |k| NAMES[k]);
+        assert_eq!(status.kind, StatusKind::Warning);
+        assert!(status.text.starts_with("Auto-align moved nothing; \"A\" stays fixed"), "{}", status.text);
+        assert!(!status.text.contains("Ctrl+Z"), "nothing to undo");
+        for part in ["A ↔ C: weak match 0.21", "B ↔ C: implausible fit", "left alone: C"] {
+            assert!(status.text.contains(part), "missing {part:?} in {}", status.text);
+        }
     }
 }

@@ -139,7 +139,11 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 
 - "Auto-align layers" (Merge → Align layers) registers every overlapping pair of enabled, calibrated layers and solves for consistent corrections. The **selected layer stays fixed** (the anchor).
 - Corrections are similarities in global world metres, composed after the current alignment and decomposed back into offset/rotation/scale about the pinned pivot (`warp::corrected_adjustment`). Identity corrections (the anchor) are skipped.
-- Assumes the calibrations are roughly right: the coarse search covers ±`SEARCH_RADIUS_M` (4 m). Pairs below `MIN_CORRELATION` or `MIN_OVERLAP_PX` are rejected and named in the status, as are layers that end up unconnected to the anchor.
+- Assumes the calibrations are roughly right: the coarse search covers ±`SEARCH_RADIUS_M` (4 m), and fits implying more than `MAX_SCALE_CHANGE` / `MAX_ROTATION_DEG` or a shift beyond the search are rejected as implausible.
+- Per pair, only pyramid levels where the overlap has `MIN_LEVEL_OVERLAP_PX` are used, and samples are spread over the overlap (not the whole layer). Refinement is Levenberg–Marquardt: a step is kept only if the correlation rises.
+- `solve_consistent` drops the pair disagreeing most with the global solution while it exceeds `MAX_CONSTRAINT_RESIDUAL_PX`. Within a single loop the misfit is shared, so only a lower-correlated (or multiply-looped) false match can be singled out.
+- Every pair ends with a `PairOutcome` (matched, too little texture, implausible, weak, inconsistent). The status names the anchor, each moved layer's shift/rotation/scale, every unused pair with its reason, and layers left unconnected to the anchor.
+- A running alignment snapshots each layer (tab id, homography, extent, adjustment, pivot) and finds tabs by id when the result arrives; any change discards it. Loading a project cancels it.
 - `warp::map_canvas` / `render_on` render single layers onto a shared canvas; `render_map` is built from them.
 - Tests: synthetic registration with rotation/scale/relighting, exact global solve, and an end-to-end case (photo misplaced by 1.2 m / 1.5° comes back within 5 cm / 0.1°).
 
