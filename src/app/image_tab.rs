@@ -11,18 +11,28 @@ use super::map_preview::MapPreview;
 use super::status::Status;
 use super::viewport::ImageViewport;
 use super::RenderSettings;
-use crate::calibration::{self, Calibration};
+use crate::calibration::{self, Calibration, CalibrationError};
 use crate::project::{self, ImageTabRecord, LayerAdjustment, PointRecord};
 use crate::warp::{self, MapLayer, RenderedMap};
 
 const POINT_LABEL_PREFIX: &str = "P";
 const TITLE_MAX_CHARS: usize = 18;
 const TITLE_ELLIPSIS: &str = "…";
+const NO_IMAGE_HINT: &str = "Load an image to begin.";
 
 pub struct LoadedImage {
     pub path: PathBuf,
     pub pixels: RgbaImage,
     pub texture: TextureHandle,
+}
+
+/// A marker being dragged. The offset between the marker and the pointer at
+/// the moment of grabbing is kept, so the marker moves *with* the pointer
+/// instead of jumping onto it.
+#[derive(Debug, Clone, Copy)]
+pub struct MarkerDrag {
+    pub index: usize,
+    pub grab_offset: (f64, f64),
 }
 
 /// A clicked pixel waiting for the user to type its world coordinates.
@@ -51,8 +61,7 @@ pub struct ImageTab {
     pub image: Option<LoadedImage>,
     pub points: Vec<PointRecord>,
     pub pending: Option<PendingPoint>,
-    /// Index of the marker being dragged.
-    pub dragging: Option<usize>,
+    pub dragging: Option<MarkerDrag>,
     pub photo_view: ImageViewport,
     pub preview_view: ImageViewport,
     pub calibration: Option<Calibration>,
@@ -60,6 +69,8 @@ pub struct ImageTab {
     pub adjustment: LayerAdjustment,
     /// Points or settings changed; recalibrate at the end of the frame.
     pub dirty: bool,
+    /// Outcome of the last recalibration, shown when the tab is selected.
+    status: Status,
 }
 
 impl ImageTab {
@@ -77,6 +88,7 @@ impl ImageTab {
             preview: None,
             adjustment: LayerAdjustment::default(),
             dirty: false,
+            status: Status::info(NO_IMAGE_HINT),
         }
     }
 
@@ -123,6 +135,7 @@ impl ImageTab {
         self.preview = None;
         self.photo_view.reset();
         self.preview_view.reset();
+        self.status = Status::info(format!("Loaded {}. Click the photo to add reference points.", self.name));
         Ok(())
     }
 
@@ -178,6 +191,23 @@ impl ImageTab {
         self.dirty = true;
     }
 
+    /// Starts dragging marker `index`, grabbed at `pointer_pixel`.
+    pub fn begin_marker_drag(&mut self, index: usize, pointer_pixel: (f64, f64)) {
+        let p = &self.points[index];
+        self.dragging =
+            Some(MarkerDrag { index, grab_offset: (p.pixel_u - pointer_pixel.0, p.pixel_v - pointer_pixel.1) });
+    }
+
+    /// Moves the dragged marker to follow `pointer_pixel`, keeping it on the photo.
+    pub fn drag_marker_to(&mut self, pointer_pixel: (f64, f64)) {
+        let (Some(drag), Some(image)) = (self.dragging, &self.image) else { return };
+        let (w, h) = image.pixels.dimensions();
+        let point = &mut self.points[drag.index];
+        point.pixel_u = (pointer_pixel.0 + drag.grab_offset.0).clamp(0.0, f64::from(w));
+        point.pixel_v = (pointer_pixel.1 + drag.grab_offset.1).clamp(0.0, f64::from(h));
+        self.dirty = true;
+    }
+
     pub fn remove_point(&mut self, index: usize) {
         self.points.remove(index);
         self.dragging = None;
@@ -205,17 +235,29 @@ impl ImageTab {
         warp::render_map(&[layer], &settings.params(max_canvas_dim))
     }
 
-    /// Recalibrates from the current points and refreshes the preview.
+    /// Outcome of the last recalibration.
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// Recalibrates from the current points, refreshes the preview, and
+    /// returns (and remembers) the outcome.
     pub fn recompute(&mut self, ctx: &egui::Context, settings: &RenderSettings) -> Status {
         self.dirty = false;
+        self.status = self.recalibrate(ctx, settings);
+        self.status.clone()
+    }
+
+    fn recalibrate(&mut self, ctx: &egui::Context, settings: &RenderSettings) -> Status {
         self.preview = None;
         self.calibration = None;
 
         let Some(image) = &self.image else {
-            return Status::info("Load an image to begin.");
+            return Status::info(NO_IMAGE_HINT);
         };
         match calibration::calibrate(&self.points, image.pixels.dimensions(), settings.max_range_m) {
             Ok(calibration) => self.calibration = Some(calibration),
+            Err(e @ CalibrationError::NotEnoughPoints { .. }) => return Status::warning(e.to_string()),
             Err(e) => return Status::error(e.to_string()),
         }
 

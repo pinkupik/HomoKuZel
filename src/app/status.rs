@@ -10,6 +10,8 @@ pub enum StatusKind {
     /// Calibration / render statistics.
     Metric,
     Success,
+    /// Not a failure, but something the user should act on.
+    Warning,
     Error,
 }
 
@@ -32,6 +34,10 @@ impl Status {
         Self { kind: StatusKind::Success, text: text.into() }
     }
 
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self { kind: StatusKind::Warning, text: text.into() }
+    }
+
     pub fn error(text: impl Into<String>) -> Self {
         Self { kind: StatusKind::Error, text: text.into() }
     }
@@ -41,6 +47,7 @@ impl Status {
             StatusKind::Info => theme::NEUTRAL_TEXT,
             StatusKind::Metric => theme::HIGHLIGHT,
             StatusKind::Success => theme::SUCCESS,
+            StatusKind::Warning => theme::WARNING,
             StatusKind::Error => theme::ERROR,
         }
     }

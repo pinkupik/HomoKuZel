@@ -124,7 +124,10 @@ impl HomoKuzelApp {
     fn select(&mut self, tab: ActiveTab) {
         self.active = tab;
         match tab {
-            ActiveTab::Image(i) => self.merged.selected_layer = i,
+            ActiveTab::Image(i) => {
+                self.merged.selected_layer = i;
+                self.status = self.tabs[i].status().clone();
+            }
             ActiveTab::Merge if !self.merged.dirty => self.status = self.merged.summary(&self.tabs),
             ActiveTab::Merge => {}
         }

@@ -2,6 +2,7 @@
 //! merge alignment) plus global render settings, so a calibration session can
 //! be saved and reopened or fed to the headless CLI export.
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -101,10 +102,15 @@ pub struct Project {
 }
 
 impl Project {
+    /// Writes the project atomically: to a temporary file next to `path`,
+    /// then renamed over it, so a failed save never destroys the previous file.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let f = std::fs::File::create(path)?;
-        serde_json::to_writer_pretty(f, self)?;
-        Ok(())
+        let json = serde_json::to_vec_pretty(self)?;
+        let mut temp_name = path.as_os_str().to_owned();
+        temp_name.push(".tmp");
+        let temp = PathBuf::from(temp_name);
+        std::fs::write(&temp, json).with_context(|| format!("writing {}", temp.display()))?;
+        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -184,6 +190,31 @@ mod tests {
         assert_eq!(project.margin_m, DEFAULT_MARGIN_M);
         assert_eq!(project.max_range_m, DEFAULT_MAX_RANGE_M);
         assert!(project.tabs[0].adjustment.enabled);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_load_roundtrip_keeps_settings_and_leaves_no_temp_file() {
+        let dir = temp_dir("roundtrip");
+        let file = dir.join("p.json");
+        let project = Project {
+            tabs: vec![ImageTabRecord {
+                name: "a".into(),
+                image_path: Some(PathBuf::from("a.jpg")),
+                points: vec![],
+                adjustment: LayerAdjustment { rotation_deg: 120.0, ..LayerAdjustment::default() },
+            }],
+            pixels_per_meter: 12.0,
+            margin_m: 1.5,
+            max_range_m: 3000.0,
+            image_path: None,
+            points: None,
+        };
+        project.save(&file).unwrap();
+        let loaded = Project::load(&file).unwrap();
+        assert_eq!(loaded.max_range_m, 3000.0);
+        assert_eq!(loaded.tabs[0].adjustment.rotation_deg, 120.0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file must be renamed away");
         std::fs::remove_dir_all(dir).ok();
     }
 

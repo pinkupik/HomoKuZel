@@ -90,7 +90,7 @@ Projects are saved as JSON containing every image tab (image path, point coordin
 cargo test
 ```
 
-Unit tests cover the homography solver (synthetic ground truth), canvas transforms, layer adjustments, map rendering, project migration and path handling, CLI parsing, and tab logic. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`.
+Unit tests cover the homography solver (synthetic ground truth), canvas transforms, layer adjustments, map rendering, project migration and path handling, CLI parsing, and tab logic. CI also runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
 ## License
 

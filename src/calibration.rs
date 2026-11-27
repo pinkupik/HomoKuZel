@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::geometry::{ForwardProjection, WorldExtent};
+use crate::geometry::{centroid, ForwardProjection, WorldExtent};
 use crate::homography::{self, Correspondence, HomographyResult};
 use crate::project::PointRecord;
 
@@ -99,12 +99,6 @@ pub fn visible_ground_extent((width, height): (u32, u32), img_to_world: &Forward
     let image_outline = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
     let visible = img_to_world.clip_to_front(&image_outline);
     WorldExtent::from_points(visible.into_iter().filter_map(|p| img_to_world.apply(p)))
-}
-
-fn centroid(points: impl ExactSizeIterator<Item = (f64, f64)>) -> (f64, f64) {
-    let n = points.len() as f64;
-    let (sx, sy) = points.fold((0.0, 0.0), |(ax, ay), (x, y)| (ax + x, ay + y));
-    (sx / n, sy / n)
 }
 
 #[cfg(test)]

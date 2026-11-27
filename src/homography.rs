@@ -4,16 +4,27 @@
 //! coordinates (X, Y) in metres, solves for the 3x3 homography H such that
 //!     [X, Y, 1]^T ~ H * [u, v, 1]^T
 //! (up to scale). With N > 4 this is an overdetermined system and the
-//! solution is the least-squares fit obtained via SVD -- the same
-//! normalized-DLT approach cv2.findHomography uses internally, minus the
-//! RANSAC outlier rejection.
+//! solution is the algebraic least-squares fit: the eigenvector of AᵀA with
+//! the smallest eigenvalue (equivalent to the smallest right singular vector
+//! of A). This is the normalized-DLT approach cv2.findHomography uses
+//! internally, minus the RANSAC outlier rejection.
 
 use nalgebra::{Matrix3, SymmetricEigen};
 
-use crate::geometry::transform_point;
+use crate::geometry::{centroid, transform_point};
 
 /// A homography has 8 degrees of freedom; each correspondence fixes 2.
 pub const MIN_CORRESPONDENCES: usize = 4;
+
+/// Relative size below which a singular value counts as zero. Applied in
+/// Hartley-normalized coordinates, where a well-posed problem has singular
+/// values of order one, so the threshold is independent of image size and
+/// world units.
+const DEGENERACY_TOLERANCE: f64 = 1e-6;
+
+/// Magnitudes below this are treated as zero when rescaling (point spread
+/// in normalization, H[2][2] in the final scale fix).
+const SCALE_NORMALIZATION_EPS: f64 = 1e-12;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Correspondence {
@@ -38,13 +49,11 @@ pub struct HomographyResult {
 /// 3x3 transform matrix and the normalized points.
 fn normalize_points(pts: &[(f64, f64)]) -> (Matrix3<f64>, Vec<(f64, f64)>) {
     let n = pts.len() as f64;
-    let (sx, sy) = pts.iter().fold((0.0, 0.0), |acc, p| (acc.0 + p.0, acc.1 + p.1));
-    let cx = sx / n;
-    let cy = sy / n;
+    let (cx, cy) = centroid(pts.iter().copied());
 
     let mean_dist: f64 = pts.iter().map(|p| (p.0 - cx).hypot(p.1 - cy)).sum::<f64>() / n;
 
-    let scale = if mean_dist > 1e-12 { (2.0_f64).sqrt() / mean_dist } else { 1.0 };
+    let scale = if mean_dist > SCALE_NORMALIZATION_EPS { (2.0_f64).sqrt() / mean_dist } else { 1.0 };
 
     let t = Matrix3::new(scale, 0.0, -scale * cx, 0.0, scale, -scale * cy, 0.0, 0.0, 1.0);
 
@@ -53,12 +62,19 @@ fn normalize_points(pts: &[(f64, f64)]) -> (Matrix3<f64>, Vec<(f64, f64)>) {
     (t, normalized)
 }
 
-/// Solves for H (mapping `src` -> `dst`) using normalized DLT + SVD.
-/// Requires at least [`MIN_CORRESPONDENCES`] correspondences, not all collinear.
+/// Solves for H (mapping pixel -> world) using normalized DLT.
+///
+/// Fails unless the correspondences determine a unique, invertible
+/// homography: at least [`MIN_CORRESPONDENCES`] distinct points, finite
+/// coordinates, and no degenerate (collinear) configuration in either space.
 pub fn solve_homography(correspondences: &[Correspondence]) -> anyhow::Result<HomographyResult> {
     let n = correspondences.len();
     if n < MIN_CORRESPONDENCES {
         anyhow::bail!("need at least {MIN_CORRESPONDENCES} correspondences, got {n}");
+    }
+    let is_finite = |(x, y): (f64, f64)| x.is_finite() && y.is_finite();
+    if !correspondences.iter().all(|c| is_finite(c.pixel) && is_finite(c.world)) {
+        anyhow::bail!("coordinates must be finite numbers");
     }
 
     let src_pts: Vec<(f64, f64)> = correspondences.iter().map(|c| c.pixel).collect();
@@ -78,24 +94,18 @@ pub fn solve_homography(correspondences: &[Correspondence]) -> anyhow::Result<Ho
         a.set_row(2 * i + 1, &nalgebra::RowDVector::from_vec(vec![0.0, 0.0, 0.0, -u, -v, -1.0, y * u, y * v, y]));
     }
 
-    // The null vector of A is the eigenvector of the 9x9 AᵀA with the smallest eigenvalue.
-    let eig = SymmetricEigen::new(a.transpose() * &a);
-    let min_idx = eig
-        .eigenvalues
-        .iter()
-        .enumerate()
-        .min_by(|(_, x), (_, y)| x.total_cmp(y))
-        .map(|(i, _)| i)
-        .ok_or_else(|| anyhow::anyhow!("empty eigenvalue set"))?;
-    let h_vec = eig.eigenvectors.column(min_idx).clone_owned();
-
-    let h_norm = Matrix3::new(h_vec[0], h_vec[1], h_vec[2], h_vec[3], h_vec[4], h_vec[5], h_vec[6], h_vec[7], h_vec[8]);
+    let h_norm = dlt_null_vector(&a)?;
+    if is_near_singular(&h_norm) {
+        anyhow::bail!(
+            "degenerate point layout: three or more points are collinear (in the photo or in world coordinates)"
+        );
+    }
 
     let t_dst_inv = t_dst.try_inverse().ok_or_else(|| anyhow::anyhow!("normalization transform was singular"))?;
 
     let h = t_dst_inv * h_norm * t_src;
     // Normalize scale so H[2][2] == 1 where possible (purely cosmetic).
-    let h = if h[(2, 2)].abs() > 1e-12 { h / h[(2, 2)] } else { h };
+    let h = if h[(2, 2)].abs() > SCALE_NORMALIZATION_EPS { h / h[(2, 2)] } else { h };
 
     let reproj_errors: Vec<f64> = correspondences
         .iter()
@@ -111,6 +121,32 @@ pub fn solve_homography(correspondences: &[Correspondence]) -> anyhow::Result<Ho
     let h_world_to_img = h.try_inverse();
 
     Ok(HomographyResult { h_img_to_world: h, h_world_to_img, reproj_errors, rms_error, max_error })
+}
+
+/// The unit vector `h` minimising `|A h|`, reshaped into a 3x3 matrix: the
+/// eigenvector of AᵀA with the smallest eigenvalue. Fails if that minimum is
+/// not unique, i.e. the points do not pin down a single homography.
+fn dlt_null_vector(a: &nalgebra::DMatrix<f64>) -> anyhow::Result<Matrix3<f64>> {
+    let eig = SymmetricEigen::new(a.transpose() * a);
+    let mut order: Vec<usize> = (0..eig.eigenvalues.len()).collect();
+    order.sort_by(|&i, &j| eig.eigenvalues[i].total_cmp(&eig.eigenvalues[j]));
+
+    // Eigenvalues of AᵀA are squared singular values of A.
+    let singular_value = |rank: usize| eig.eigenvalues[order[rank]].max(0.0).sqrt();
+    let largest = singular_value(order.len() - 1);
+    if singular_value(1) <= DEGENERACY_TOLERANCE * largest {
+        anyhow::bail!("points do not determine a unique homography (duplicates or fewer than 4 distinct points)");
+    }
+
+    let h = eig.eigenvectors.column(order[0]);
+    Ok(Matrix3::new(h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]))
+}
+
+/// Whether a (normalized-coordinate) homography is too close to singular to
+/// be a real plane-to-plane mapping.
+fn is_near_singular(h: &Matrix3<f64>) -> bool {
+    let singular_values = h.singular_values();
+    singular_values.min() <= DEGENERACY_TOLERANCE * singular_values.max()
 }
 
 /// For each correspondence: the RMS error (metres) of a fit made from all the
@@ -148,9 +184,54 @@ mod tests {
             Correspondence { pixel: (80.0, 120.0), world: (-5.0, 3.0) },
         ];
         let result = solve_homography(&correspondences).expect("solve failed");
-        eprintln!("H = {}", result.h_img_to_world);
-        eprintln!("errors = {:?}", result.reproj_errors);
         assert!(result.rms_error < 1e-6, "RMS error too high: {}", result.rms_error);
+    }
+
+    fn corr(u: f64, v: f64, x: f64, y: f64) -> Correspondence {
+        Correspondence { pixel: (u, v), world: (x, y) }
+    }
+
+    #[test]
+    fn rejects_degenerate_layouts() {
+        let cases = [
+            (
+                "collinear pixels",
+                [corr(0., 0., 0., 0.), corr(100., 0., 10., 0.), corr(200., 0., 10., 10.), corr(300., 0., 0., 10.)],
+            ),
+            (
+                "collinear world",
+                [corr(0., 0., 0., 0.), corr(100., 0., 1., 0.), corr(100., 100., 2., 0.), corr(0., 100., 3., 0.)],
+            ),
+            (
+                "three of four collinear",
+                [corr(0., 0., 0., 0.), corr(100., 0., 10., 0.), corr(200., 0., 20., 0.), corr(0., 100., 0., 10.)],
+            ),
+            (
+                "duplicate point",
+                [corr(0., 0., 0., 0.), corr(0., 0., 0., 0.), corr(100., 100., 10., 10.), corr(0., 100., 0., 10.)],
+            ),
+            (
+                "non-finite",
+                [
+                    corr(0., 0., f64::NAN, 0.),
+                    corr(100., 0., 10., 0.),
+                    corr(100., 100., 10., 10.),
+                    corr(0., 100., 0., 10.),
+                ],
+            ),
+        ];
+        for (name, correspondences) in cases {
+            assert!(solve_homography(&correspondences).is_err(), "{name} must be rejected");
+        }
+    }
+
+    #[test]
+    fn accepts_a_strongly_oblique_but_valid_layout() {
+        // Ground trapezoid seen at a grazing angle: far edge is only 40 px wide.
+        let correspondences =
+            [corr(0., 470., 0., 0.), corr(640., 470., 10., 0.), corr(340., 210., 10., 50.), corr(300., 210., 0., 50.)];
+        let result = solve_homography(&correspondences).expect("valid perspective must be accepted");
+        assert!(result.rms_error < 1e-6);
     }
 
     #[test]
@@ -179,7 +260,6 @@ mod tests {
             .collect();
 
         let result = solve_homography(&correspondences).expect("solve failed");
-        eprintln!("errors = {:?}", result.reproj_errors);
         assert!(result.rms_error < 1e-6, "RMS error too high: {}", result.rms_error);
     }
 }

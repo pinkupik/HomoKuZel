@@ -141,16 +141,18 @@ fn handle_photo_input(tab: &mut ImageTab, frame: &ViewFrame) {
     let pointer = response.interact_pointer_pos();
 
     if response.drag_started() {
-        tab.dragging = pointer.and_then(|pos| marker_at(tab, frame, pos));
+        // egui reports a drag only after the pointer has moved past a
+        // threshold, so pick the marker where the button went *down*.
+        let press_origin = response.ctx.input(|i| i.pointer.press_origin());
+        if let Some(origin) = press_origin {
+            if let Some(index) = marker_at(tab, frame, origin) {
+                tab.begin_marker_drag(index, frame.screen_to_texture(origin));
+            }
+        }
     }
     if response.dragged() {
         match (tab.dragging, pointer) {
-            (Some(i), Some(pos)) => {
-                let (u, v) = frame.screen_to_texture(pos);
-                tab.points[i].pixel_u = u;
-                tab.points[i].pixel_v = v;
-                tab.dirty = true;
-            }
+            (Some(_), Some(pos)) => tab.drag_marker_to(frame.screen_to_texture(pos)),
             (None, _) => tab.photo_view.pan_by(response.drag_delta()),
             (Some(_), None) => {}
         }
@@ -161,7 +163,7 @@ fn handle_photo_input(tab: &mut ImageTab, frame: &ViewFrame) {
 
     let Some(pos) = pointer else { return };
     let hit = marker_at(tab, frame, pos);
-    if response.clicked() && hit.is_none() {
+    if response.clicked() && hit.is_none() && frame.image_rect.contains(pos) {
         tab.pending = Some(PendingPoint::new(frame.screen_to_texture(pos)));
     }
     if response.secondary_clicked() {
@@ -236,7 +238,7 @@ pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab) {
     let mut to_delete = None;
 
     egui::ScrollArea::vertical().max_height(POINTS_TABLE_MAX_HEIGHT).show(ui, |ui| {
-        egui::Grid::new("points_table").striped(true).num_columns(7).show(ui, |ui| {
+        egui::Grid::new("points_table").striped(true).num_columns(POINTS_TABLE_COLUMNS.len()).show(ui, |ui| {
             for (header, hint) in POINTS_TABLE_COLUMNS {
                 let label = ui.strong(*header);
                 if !hint.is_empty() {
@@ -286,7 +288,8 @@ pub fn preview_panel(ui: &mut egui::Ui, tab: &mut ImageTab, show_grid: bool) {
     });
 
     let Some(preview) = &tab.preview else {
-        ui.centered_and_justified(|ui| ui.label(format!("Add >= {MIN_POINTS} points to compute the homography.")));
+        let status = tab.status();
+        ui.centered_and_justified(|ui| ui.label(RichText::new(&status.text).color(status.color())));
         return;
     };
     preview.show(ui, &mut tab.preview_view, show_grid);

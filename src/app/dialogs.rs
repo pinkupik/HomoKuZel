@@ -53,10 +53,28 @@ pub fn save_project(start_dir: Option<&Path>, file_name: &str) -> Option<PathBuf
         .add_filter("HomoKuŽel Project (*.json)", PROJECT_EXTENSIONS)
         .set_file_name(file_name)
         .save_file()
+        .map(|path| with_extension(path, PROJECT_EXTENSIONS))
 }
 
 pub fn save_png(title: &str, start_dir: Option<&Path>, file_name: &str) -> Option<PathBuf> {
-    dialog(title, start_dir).add_filter("PNG Image (*.png)", PNG_EXTENSIONS).set_file_name(file_name).save_file()
+    dialog(title, start_dir)
+        .add_filter("PNG Image (*.png)", PNG_EXTENSIONS)
+        .set_file_name(file_name)
+        .save_file()
+        .map(|path| with_extension(path, PNG_EXTENSIONS))
+}
+
+/// Some platform dialogs (e.g. GTK) don't append the filter's extension.
+/// Without it a project would not be recognised on drop, and the image
+/// encoder could not tell which format to write.
+fn with_extension(path: PathBuf, extensions: &[&str]) -> PathBuf {
+    if has_extension(&path, extensions) {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(extensions[0]);
+    PathBuf::from(name)
 }
 
 #[cfg(test)]
@@ -70,5 +88,21 @@ mod tests {
         assert!(!is_image_file(Path::new("x.json")));
         assert!(is_project_file(Path::new("track.JSON")));
         assert!(!is_project_file(Path::new("noext")));
+    }
+
+    #[test]
+    fn missing_extension_is_appended() {
+        assert_eq!(with_extension(PathBuf::from("track"), PROJECT_EXTENSIONS), Path::new("track.json"));
+        assert_eq!(with_extension(PathBuf::from("map.PNG"), PNG_EXTENSIONS), Path::new("map.PNG"));
+        assert_eq!(with_extension(PathBuf::from("map.v2"), PNG_EXTENSIONS), Path::new("map.v2.png"));
+    }
+
+    /// The dialog must only offer formats the `image` crate was built to decode.
+    #[test]
+    fn every_offered_image_extension_is_decodable() {
+        for ext in IMAGE_EXTENSIONS {
+            let format = image::ImageFormat::from_extension(ext);
+            assert!(format.is_some_and(|f| f.reading_enabled()), "{ext} is offered but cannot be decoded");
+        }
     }
 }

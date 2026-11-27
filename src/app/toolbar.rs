@@ -36,7 +36,9 @@ const RANGE_FIELD: SettingField = SettingField {
 
 fn setting_field(ui: &mut egui::Ui, field: &SettingField, value: &mut f64) -> bool {
     ui.label(field.label);
-    ui.add(DragValue::new(value).range(field.range.clone()).speed(field.speed)).on_hover_text(field.hint).changed()
+    // Clamp only while dragging; keep out-of-range values loaded from a project.
+    let drag = DragValue::new(value).range(field.range.clone()).clamp_existing_to_range(false).speed(field.speed);
+    ui.add(drag).on_hover_text(field.hint).changed()
 }
 
 /// Hover text with the action's keyboard shortcut appended, if it has one.

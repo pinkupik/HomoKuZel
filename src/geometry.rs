@@ -9,6 +9,13 @@ use nalgebra::{Matrix3, Vector3};
 /// the calibration data, i.e. numerically meaningless.
 const MIN_RELATIVE_DEPTH: f64 = 1e-6;
 
+/// Mean of a non-empty set of points.
+pub fn centroid(points: impl ExactSizeIterator<Item = (f64, f64)>) -> (f64, f64) {
+    let n = points.len() as f64;
+    let (sx, sy) = points.fold((0.0, 0.0), |(ax, ay), (x, y)| (ax + x, ay + y));
+    (sx / n, sy / n)
+}
+
 /// Applies a 3x3 projective transform to a 2D point (homogeneous divide included).
 pub fn transform_point(m: &Matrix3<f64>, (x, y): (f64, f64)) -> (f64, f64) {
     let p = m * Vector3::new(x, y, 1.0);
@@ -78,6 +85,27 @@ impl ForwardProjection {
         }
         clipped
     }
+}
+
+/// Grid spacings (metres) in a 1-2-5 sequence.
+const GRID_STEPS_M: &[f64] = &[0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+
+/// Finest 1-2-5 grid spacing that is at least `min_step_m` and keeps lines at
+/// least `min_spacing` apart at `units_per_metre` (pixels or screen points).
+/// Falls back to the coarsest step.
+pub fn grid_step(units_per_metre: f64, min_spacing: f64, min_step_m: f64) -> f64 {
+    GRID_STEPS_M
+        .iter()
+        .copied()
+        .filter(|&step| step >= min_step_m)
+        .find(|&step| step * units_per_metre >= min_spacing)
+        .unwrap_or(GRID_STEPS_M[GRID_STEPS_M.len() - 1])
+}
+
+/// Multiples of `step` within `[a, b]` (in either order).
+pub fn grid_multiples(a: f64, b: f64, step: f64) -> impl Iterator<Item = f64> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    ((lo / step).ceil() as i64..=(hi / step).floor() as i64).map(move |k| k as f64 * step)
 }
 
 /// Axis-aligned bounding box in world metres.
@@ -167,7 +195,9 @@ pub struct CanvasTransform {
 
 impl CanvasTransform {
     /// Sizes a canvas for `extent` at `pixels_per_meter`, shrinking the
-    /// resolution uniformly so neither side exceeds `max_dim` pixels.
+    /// resolution uniformly so neither side exceeds `max_dim` pixels. The
+    /// resulting `extent` is what the whole-pixel canvas actually covers,
+    /// anchored at the requested top-left corner.
     pub fn fit(extent: WorldExtent, pixels_per_meter: f64, max_dim: u32) -> Self {
         let requested_w = extent.width() * pixels_per_meter;
         let requested_h = extent.height() * pixels_per_meter;
@@ -179,12 +209,15 @@ impl CanvasTransform {
             pixels_per_meter
         };
 
-        Self {
-            extent,
-            pixels_per_meter: ppm,
-            width: ((extent.width() * ppm).round() as u32).clamp(1, max_dim),
-            height: ((extent.height() * ppm).round() as u32).clamp(1, max_dim),
-        }
+        let width = ((extent.width() * ppm).round() as u32).clamp(1, max_dim);
+        let height = ((extent.height() * ppm).round() as u32).clamp(1, max_dim);
+        let covered = WorldExtent {
+            x_min: extent.x_min,
+            x_max: extent.x_min + f64::from(width) / ppm,
+            y_min: extent.y_max - f64::from(height) / ppm,
+            y_max: extent.y_max,
+        };
+        Self { extent: covered, pixels_per_meter: ppm, width, height }
     }
 
     /// Canvas pixels -> world metres.
@@ -304,6 +337,31 @@ mod tests {
         assert_eq!(a.intersect(&b), Some(WorldExtent { x_min: 5.0, x_max: 10.0, y_min: 0.0, y_max: 5.0 }));
         let far = WorldExtent { x_min: 50.0, x_max: 60.0, y_min: 0.0, y_max: 1.0 };
         assert_eq!(a.intersect(&far), None);
+    }
+
+    #[test]
+    fn canvas_extent_matches_whole_pixels() {
+        // 10.03 m at 10 px/m rounds to 100 px, which covers exactly 10 m.
+        let canvas = CanvasTransform::fit(WorldExtent { x_min: 0.0, x_max: 10.03, y_min: 0.0, y_max: 5.0 }, 10.0, 1000);
+        assert_eq!(canvas.width, 100);
+        assert!((canvas.extent.x_max - 10.0).abs() < EPS);
+        assert_eq!(canvas.world_to_canvas((canvas.extent.x_max, canvas.extent.y_min)), (100.0, 50.0));
+    }
+
+    #[test]
+    fn grid_step_is_the_finest_readable_spacing() {
+        assert_eq!(grid_step(1000.0, 40.0, 0.0), 0.1);
+        assert_eq!(grid_step(40.0, 40.0, 0.0), 1.0);
+        assert_eq!(grid_step(40.0 / 3.0, 40.0, 0.0), 5.0);
+        assert_eq!(grid_step(1000.0, 40.0, 1.0), 1.0, "minimum step respected");
+        assert_eq!(grid_step(1e-9, 40.0, 0.0), 1000.0, "falls back to the coarsest step");
+    }
+
+    #[test]
+    fn grid_multiples_cover_range_in_either_order() {
+        let forward: Vec<f64> = grid_multiples(-1.2, 3.1, 1.0).collect();
+        assert_eq!(forward, vec![-1.0, 0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(grid_multiples(3.1, -1.2, 1.0).collect::<Vec<_>>(), forward);
     }
 
     #[test]

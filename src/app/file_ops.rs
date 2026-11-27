@@ -45,16 +45,16 @@ impl HomoKuzelApp {
     }
 
     pub(super) fn open_image_in(&mut self, ctx: &egui::Context, index: usize, path: &Path) {
-        match self.tabs[index].open_image(ctx, path) {
+        let result = self.tabs[index].open_image(ctx, path);
+        // Selecting shows the tab's own status ("Loaded ..."); a failure overrides it.
+        self.select(ActiveTab::Image(index));
+        match result {
             Ok(()) => {
                 self.prefs.remember_file(path);
-                self.status =
-                    Status::info(format!("Loaded {}. Click the photo to add reference points.", self.tabs[index].name));
                 self.merged.dirty = true;
             }
             Err(e) => self.status = Status::error(format!("Failed to load {}: {e}", path.display())),
         }
-        self.select(ActiveTab::Image(index));
     }
 
     pub(super) fn open_image_dialog(&mut self, ctx: &egui::Context) {
@@ -172,7 +172,7 @@ impl HomoKuzelApp {
                 dialogs::display_name(path),
                 self.tabs.len()
             )),
-            Ok(warnings) => Status::error(format!("Loaded project with missing images: {}", warnings.join("; "))),
+            Ok(warnings) => Status::warning(format!("Loaded project with missing images: {}", warnings.join("; "))),
             Err(e) => Status::error(format!("Load failed: {e:#}")),
         };
     }

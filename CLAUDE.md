@@ -41,7 +41,7 @@ Pure logic (no egui; unit-tested):
 | `main.rs` | Dispatches the parsed CLI command, then launches the eframe window |
 | `cli.rs` | `parse_args` → `Command`, and the headless `run_export` |
 | `geometry.rs` | `transform_point`, `ForwardProjection` (a homography restricted to in front of the camera; horizon clipping), `WorldExtent`, `CanvasTransform` (world ↔ canvas pixels) |
-| `homography.rs` | `solve_homography` (normalized DLT, smallest eigenvector of AᵀA), `rms_without_each` (outlier hint) |
+| `homography.rs` | `solve_homography` (normalized DLT, smallest eigenvector of AᵀA). It rejects non-finite input, a non-unique null space (duplicates) and a near-singular normalized H (collinear layouts). Also `rms_without_each` (outlier hint) |
 | `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
 | `project.rs` | Serde project format, legacy migration, `resolve_image_path` / `portable_image_path` |
@@ -68,7 +68,7 @@ GUI (`src/app/`):
 
 All transforms are `nalgebra::Matrix3<f64>`, applied with `geometry::transform_point`, which does the homogeneous divide.
 
-1. **Image pixel `(u, v)`**: source photo at full resolution, origin at the top-left, v pointing down. Stored as `PointRecord.pixel_u/v`.
+1. **Image pixel `(u, v)`**: source photo at full resolution, origin at the top-left, v pointing down. Stored as `PointRecord.pixel_u/v`. **Corner convention everywhere:** pixel k spans [k, k+1) and its centre is k + 0.5. Clicks, extents and `bilinear_sample` all use it (the sampler subtracts 0.5 internally). Canvas pixels follow the same rule (`cx + 0.5` is a centre).
 2. **Layer-local world `(X, Y)` metres**: defined by the typed reference coordinates. `+Y` is "up". `Calibration.img_to_world` maps 1 → 2 and `Calibration.world_to_img` maps 2 → 1. Both are `ForwardProjection`s, which return `None` for points behind the camera or beyond the horizon. Use them, not raw matrices, for anything that could leave the reference area.
 3. **Global world metres**: the merged-map frame. `warp::layer_adjustment_matrix(image_extent, adj)` maps local → global (scale and rotation about the extent centre, then offset). The default adjustment is the identity.
 4. **Canvas pixel**: `CanvasTransform { extent (margin included), pixels_per_meter, width, height }`, with `world_to_canvas` and `canvas_to_world_matrix`. **Y is flipped.** `CanvasTransform::fit` lowers the ppm when the canvas would exceed the cap (`PREVIEW_MAX_CANVAS_DIM` = 3000, `EXPORT_MAX_CANVAS_DIM` = 8000). Always use the returned transform, never the requested ppm.
@@ -86,7 +86,9 @@ The renderer inverse-maps each canvas pixel with `world_to_img.after_affine(adju
 - **Dirty flags**: an edit sets `tab.dirty` or `merged.dirty`. At the end of the frame, `recompute_dirty` recalibrates dirty tabs. The merged map is recomposited only while the Merge tab is visible, because exports render separately.
 - `open_image` (the user picks a new photo: points and views are reset) is deliberately separate from `attach_image` (pixels only, used when restoring a project). Don't merge them.
 - Tabs are addressed by index, so `close_tab` fixes up `active` and `selected_layer`. `ImageTab.id` exists only to keep texture names unique.
-- Status messages are typed (`Status::info/metric/success/error`), and the colour comes from the kind.
+- Status messages are typed (`Status::info/metric/success/warning/error`), and the colour comes from the kind. Each `ImageTab` keeps the status of its last recalibration (`status()`), shown when the tab is selected and in an empty preview.
+- Point edits go through `ImageTab` methods (`add_point`, `begin_marker_drag`/`drag_marker_to`, `remove_point`, `clear_points`), which own the `dirty` flag. Marker drags keep the grab offset, picked at `press_origin` because egui reports drags only after a threshold.
+- `DragValue`s use `.clamp_existing_to_range(false)`. egui clamps existing values by default and reports that as a change, which would silently rewrite project values.
 
 ## Project JSON (`project.rs`)
 
@@ -102,6 +104,7 @@ The renderer inverse-maps each canvas pixel with `world_to_img.after_affine(adju
   ],
   "pixels_per_meter": 25.0,
   "margin_m": 4.0,
+  "max_range_m": 100.0,
   "image_path": null,
   "points": null
 }

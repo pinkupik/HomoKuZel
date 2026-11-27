@@ -10,7 +10,7 @@ use nalgebra::Matrix3;
 use rayon::prelude::*;
 
 use crate::calibration::Calibration;
-use crate::geometry::{CanvasTransform, ForwardProjection, WorldExtent};
+use crate::geometry::{grid_multiples, grid_step, CanvasTransform, ForwardProjection, WorldExtent};
 use crate::project::LayerAdjustment;
 
 /// Canvas size cap for interactive previews (keeps re-rendering responsive).
@@ -24,7 +24,10 @@ const MIN_LAYER_SCALE: f64 = 0.001;
 const RGBA_CHANNELS: usize = 4;
 const TRANSPARENT: Rgba<u8> = Rgba([0, 0, 0, 0]);
 
-const GRID_SPACING_M: f64 = 1.0;
+/// Finest grid spacing baked into exports.
+const EXPORT_GRID_MIN_STEP_M: f64 = 1.0;
+/// Exported grid lines are never closer than this many pixels.
+const EXPORT_GRID_MIN_SPACING_PX: f64 = 4.0;
 const GRID_COLOR: Rgba<u8> = Rgba([255, 255, 255, 90]);
 const ORIGIN_MARKER_COLOR: Rgba<u8> = Rgba([230, 60, 60, 255]);
 const ORIGIN_MARKER_HALF_LEN_PX: i64 = 10;
@@ -97,7 +100,8 @@ pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Rend
         .zip(&adjustments)
         .filter(|(l, _)| l.adjustment.opacity > 0.0)
         .map(|(l, adjustment)| {
-            let world_to_local = adjustment.try_inverse().unwrap_or_else(Matrix3::identity);
+            let world_to_local =
+                adjustment.try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
             LayerSampler {
                 src: l.src,
                 canvas_to_img: l.calibration.world_to_img.after_affine(&(world_to_local * canvas_to_world)),
@@ -121,47 +125,78 @@ pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Rend
 
 /// Blends every layer's sample at one canvas pixel, back to front.
 fn composite_pixel(samplers: &[LayerSampler<'_>], canvas_px: (f64, f64)) -> Rgba<u8> {
-    let mut dst = [0.0f64; 3];
-    let mut dst_a = 0.0f64;
-
+    let mut acc = Blend::TRANSPARENT;
     for sampler in samplers {
         let Some((u, v)) = sampler.canvas_to_img.apply(canvas_px) else { continue };
         let Some(color) = bilinear_sample(sampler.src, u, v) else { continue };
-        let src_a = f64::from(color.0[3]) / 255.0 * sampler.opacity;
-        if src_a <= 0.0 {
-            continue;
-        }
-
-        let out_a = src_a + dst_a * (1.0 - src_a);
-        for (c, d) in dst.iter_mut().enumerate() {
-            *d = (f64::from(color.0[c]) * src_a + *d * dst_a * (1.0 - src_a)) / out_a;
-        }
-        dst_a = out_a;
+        acc.over(color, sampler.opacity);
     }
-
-    if dst_a <= 0.0 {
-        return TRANSPARENT;
-    }
-    let to_u8 = |v: f64| v.round().clamp(0.0, 255.0) as u8;
-    Rgba([to_u8(dst[0]), to_u8(dst[1]), to_u8(dst[2]), to_u8(dst_a * 255.0)])
+    acc.to_rgba()
 }
 
-/// Bilinear sample at sub-pixel `(u, v)`, or `None` outside the image.
+/// Straight (non-premultiplied) colour accumulated in f64 so that several
+/// layers can be blended without intermediate rounding.
+#[derive(Clone, Copy)]
+struct Blend {
+    rgb: [f64; 3],
+    alpha: f64,
+}
+
+impl Blend {
+    const TRANSPARENT: Self = Self { rgb: [0.0; 3], alpha: 0.0 };
+
+    fn from_rgba(color: Rgba<u8>) -> Self {
+        let [r, g, b, a] = color.0.map(f64::from);
+        Self { rgb: [r, g, b], alpha: a / 255.0 }
+    }
+
+    /// Porter-Duff "over": paints `color`, scaled by `opacity`, on top.
+    fn over(&mut self, color: Rgba<u8>, opacity: f64) {
+        let src = Self::from_rgba(color);
+        let src_a = src.alpha * opacity;
+        if src_a <= 0.0 {
+            return;
+        }
+        let out_a = src_a + self.alpha * (1.0 - src_a);
+        for (dst, s) in self.rgb.iter_mut().zip(src.rgb) {
+            *dst = (s * src_a + *dst * self.alpha * (1.0 - src_a)) / out_a;
+        }
+        self.alpha = out_a;
+    }
+
+    fn to_rgba(self) -> Rgba<u8> {
+        if self.alpha <= 0.0 {
+            return TRANSPARENT;
+        }
+        let to_u8 = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+        let [r, g, b] = self.rgb.map(to_u8);
+        Rgba([r, g, b, to_u8(self.alpha * 255.0)])
+    }
+}
+
+/// Bilinear sample at continuous image coordinates `(u, v)`, or `None`
+/// outside the image.
+///
+/// Uses the same convention as clicked points and image extents: pixel `k`
+/// covers `[k, k+1)` with its centre at `k + 0.5`. Within half a pixel of the
+/// border the nearest edge pixels are used, so the whole image is rendered.
 #[inline]
 fn bilinear_sample(src: &RgbaImage, u: f64, v: f64) -> Option<Rgba<u8>> {
     let (w, h) = src.dimensions();
-    if u < 0.0 || v < 0.0 || u >= w as f64 - 1.0 || v >= h as f64 - 1.0 {
+    if !(0.0..f64::from(w)).contains(&u) || !(0.0..f64::from(h)).contains(&v) {
         return None;
     }
-    let x0 = u.floor() as u32;
-    let y0 = v.floor() as u32;
-    let fx = u - x0 as f64;
-    let fy = v - y0 as f64;
+    // Shift to pixel-centre coordinates, where integer values hit centres.
+    let x = (u - 0.5).clamp(0.0, f64::from(w - 1));
+    let y = (v - 0.5).clamp(0.0, f64::from(h - 1));
+    let (x0, y0) = (x.floor() as u32, y.floor() as u32);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = (x - f64::from(x0), y - f64::from(y0));
 
     let p00 = src.get_pixel(x0, y0).0;
-    let p10 = src.get_pixel(x0 + 1, y0).0;
-    let p01 = src.get_pixel(x0, y0 + 1).0;
-    let p11 = src.get_pixel(x0 + 1, y0 + 1).0;
+    let p10 = src.get_pixel(x1, y0).0;
+    let p01 = src.get_pixel(x0, y1).0;
+    let p11 = src.get_pixel(x1, y1).0;
 
     let mut out = [0u8; RGBA_CHANNELS];
     for c in 0..RGBA_CHANNELS {
@@ -172,58 +207,66 @@ fn bilinear_sample(src: &RgbaImage, u: f64, v: f64) -> Option<Rgba<u8>> {
     Some(Rgba(out))
 }
 
-/// Bakes a 1 m grid and an origin cross into an exported canvas. Because the
-/// canvas is an axis-aligned scale of world space, grid lines fall on whole
-/// pixel rows/columns.
+/// Bakes a metric grid and an origin cross into an exported canvas. Lines are
+/// [`EXPORT_GRID_MIN_STEP_M`] apart, coarsened (1-2-5 steps) whenever they
+/// would be closer than [`EXPORT_GRID_MIN_SPACING_PX`]; that also bounds the
+/// work for huge extents. Because the canvas is an axis-aligned scale of world
+/// space, grid lines fall on whole pixel rows/columns.
 pub fn draw_grid_overlay(image: &mut RgbaImage, canvas: &CanvasTransform) {
     let (w, h) = image.dimensions();
-    let column_of = |x: f64| canvas.world_to_canvas((x, 0.0)).0.round() as i64;
-    let row_of = |y: f64| canvas.world_to_canvas((0.0, y)).1.round() as i64;
-    let extent = &canvas.extent;
-
-    for x in grid_lines(extent.x_min, extent.x_max) {
-        if let Ok(col) = u32::try_from(column_of(x)) {
-            if col < w {
-                (0..h).for_each(|row| blend_pixel(image, col, row, GRID_COLOR));
-            }
-        }
+    let (columns, rows) = export_grid_lines(canvas);
+    for &col in &columns {
+        (0..h).for_each(|row| blend_pixel(image, col, row, GRID_COLOR));
     }
-    for y in grid_lines(extent.y_min, extent.y_max) {
-        if let Ok(row) = u32::try_from(row_of(y)) {
-            if row < h {
-                (0..w).for_each(|col| blend_pixel(image, col, row, GRID_COLOR));
-            }
-        }
+    for &row in &rows {
+        (0..w).for_each(|col| blend_pixel(image, col, row, GRID_COLOR));
     }
 
-    let (ox, oy) = (column_of(0.0), row_of(0.0));
+    let (ox, oy) = (canvas_column(canvas, 0.0), canvas_row(canvas, 0.0));
     for d in -ORIGIN_MARKER_HALF_LEN_PX..=ORIGIN_MARKER_HALF_LEN_PX {
-        blend_pixel_checked(image, ox + d, oy, ORIGIN_MARKER_COLOR);
-        blend_pixel_checked(image, ox, oy + d, ORIGIN_MARKER_COLOR);
-    }
-}
-
-/// World coordinates of grid lines strictly inside `[min, max)`.
-fn grid_lines(min: f64, max: f64) -> impl Iterator<Item = f64> {
-    let first = (min / GRID_SPACING_M).ceil() as i64;
-    let last = (max / GRID_SPACING_M).ceil() as i64;
-    (first..last).map(|i| i as f64 * GRID_SPACING_M)
-}
-
-fn blend_pixel_checked(image: &mut RgbaImage, x: i64, y: i64, color: Rgba<u8>) {
-    if let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) {
-        if x < image.width() && y < image.height() {
-            blend_pixel(image, x, y, color);
+        if let (Some(x), Some(y)) = (index_in(ox + d, w), index_in(oy, h)) {
+            blend_pixel(image, x, y, ORIGIN_MARKER_COLOR);
+        }
+        if let (Some(x), Some(y)) = (index_in(ox, w), index_in(oy + d, h)) {
+            blend_pixel(image, x, y, ORIGIN_MARKER_COLOR);
         }
     }
 }
 
-/// Alpha-blends `color` over the pixel and makes the result opaque.
+/// Pixel columns and rows of the exported grid lines.
+fn export_grid_lines(canvas: &CanvasTransform) -> (Vec<u32>, Vec<u32>) {
+    let step = grid_step(canvas.pixels_per_meter, EXPORT_GRID_MIN_SPACING_PX, EXPORT_GRID_MIN_STEP_M);
+    let extent = &canvas.extent;
+    let columns = grid_multiples(extent.x_min, extent.x_max, step)
+        .filter_map(|x| index_in(canvas_column(canvas, x), canvas.width))
+        .collect();
+    let rows = grid_multiples(extent.y_min, extent.y_max, step)
+        .filter_map(|y| index_in(canvas_row(canvas, y), canvas.height))
+        .collect();
+    (columns, rows)
+}
+
+/// Pixel column containing world `x` (a line at continuous canvas
+/// coordinate `c` is drawn in the pixel that contains it).
+fn canvas_column(canvas: &CanvasTransform, x: f64) -> i64 {
+    canvas.world_to_canvas((x, 0.0)).0.floor() as i64
+}
+
+fn canvas_row(canvas: &CanvasTransform, y: f64) -> i64 {
+    canvas.world_to_canvas((0.0, y)).1.floor() as i64
+}
+
+/// `index` as a pixel index if it lies in `0..len`.
+fn index_in(index: i64, len: u32) -> Option<u32> {
+    u32::try_from(index).ok().filter(|&i| i < len)
+}
+
+/// Paints `color` over the pixel with proper alpha compositing, so lines
+/// over transparent areas stay translucent.
 fn blend_pixel(image: &mut RgbaImage, x: u32, y: u32, color: Rgba<u8>) {
-    let bg = image.get_pixel(x, y).0;
-    let a = f64::from(color.0[3]) / 255.0;
-    let mix = |c: usize| (f64::from(color.0[c]) * a + f64::from(bg[c]) * (1.0 - a)).round() as u8;
-    image.put_pixel(x, y, Rgba([mix(0), mix(1), mix(2), 255]));
+    let mut blend = Blend::from_rgba(*image.get_pixel(x, y));
+    blend.over(color, 1.0);
+    image.put_pixel(x, y, blend.to_rgba());
 }
 
 #[cfg(test)]
@@ -280,12 +323,33 @@ mod tests {
 
         let map = render_map(&[layer], &params).unwrap();
         assert_eq!((map.canvas.width, map.canvas.height), (20, 10));
-        // Canvas pixel centres sit half a pixel into the source, so compare a
-        // blend of the four neighbours away from the border.
-        let px = map.image.get_pixel(5, 5).0;
-        assert_eq!(px[3], 255);
-        assert!((i32::from(px[0]) - 55).abs() <= 1, "red {}", px[0]);
-        assert!((i32::from(px[1]) - 110).abs() <= 1, "green {}", px[1]);
+        // Pixel centres map onto pixel centres, so samples are exact copies,
+        // including the last row and column.
+        assert_eq!(map.image.get_pixel(5, 5).0, src.get_pixel(5, 5).0);
+        assert_eq!(map.image.get_pixel(19, 9).0, src.get_pixel(19, 9).0);
+        assert_eq!(map.image.get_pixel(0, 0).0, src.get_pixel(0, 0).0);
+    }
+
+    #[test]
+    fn grid_over_transparent_canvas_stays_translucent() {
+        let canvas = CanvasTransform::fit(WorldExtent { x_min: -2.0, x_max: 2.0, y_min: -2.0, y_max: 2.0 }, 10.0, 1000);
+        let mut image = RgbaImage::new(canvas.width, canvas.height);
+        draw_grid_overlay(&mut image, &canvas);
+        let (col, _) = canvas.world_to_canvas((1.0, 0.0));
+        let on_line = image.get_pixel(col as u32, 5).0;
+        assert_eq!(on_line[3], GRID_COLOR.0[3], "grid alpha must not become opaque");
+        assert_eq!(&on_line[..3], &GRID_COLOR.0[..3]);
+    }
+
+    #[test]
+    fn export_grid_coarsens_instead_of_flooding_huge_canvases() {
+        // 2000 km wide at 0.004 px/m: a 1 m grid would mean millions of lines.
+        let extent = WorldExtent { x_min: -1e6, x_max: 1e6, y_min: -1e6, y_max: 1e6 };
+        let canvas = CanvasTransform::fit(extent, 25.0, 8000);
+        let (columns, rows) = export_grid_lines(&canvas);
+        let max_lines = |pixels: u32| (f64::from(pixels) / EXPORT_GRID_MIN_SPACING_PX) as usize + 1;
+        assert!(columns.len() <= max_lines(canvas.width), "{} columns", columns.len());
+        assert!(rows.len() <= max_lines(canvas.height), "{} rows", rows.len());
     }
 
     #[test]

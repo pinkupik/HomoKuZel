@@ -16,11 +16,13 @@ use crate::warp::{self, MapLayer, RenderedMap};
 const MERGED_TEXTURE_NAME: &str = "merged_map";
 const LAYER_LIST_MAX_HEIGHT: f32 = 180.0;
 
-const OFFSET_RANGE_M: std::ops::RangeInclusive<f64> = -50.0..=50.0;
+// Ranges limit dragging only; values outside them (e.g. from a hand-edited
+// project) are kept as they are rather than silently clamped.
+const OFFSET_RANGE_M: std::ops::RangeInclusive<f64> = -1000.0..=1000.0;
 const OFFSET_DRAG_SPEED: f64 = 0.02;
-const ROTATION_RANGE_DEG: std::ops::RangeInclusive<f64> = -45.0..=45.0;
+const ROTATION_RANGE_DEG: std::ops::RangeInclusive<f64> = -180.0..=180.0;
 const ROTATION_DRAG_SPEED: f64 = 0.1;
-const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.5..=2.0;
+const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=10.0;
 const SCALE_DRAG_SPEED: f64 = 0.002;
 
 #[derive(Default)]
@@ -137,7 +139,7 @@ fn adjustment_editor(ui: &mut egui::Ui, adj: &mut LayerAdjustment) -> bool {
     let mut drag_row = |ui: &mut egui::Ui, label: &str, value: &mut f64, speed: f64, range| {
         ui.horizontal(|ui| {
             ui.label(label);
-            changed |= ui.add(DragValue::new(value).speed(speed).range(range)).changed();
+            changed |= ui.add(DragValue::new(value).speed(speed).range(range).clamp_existing_to_range(false)).changed();
         });
     };
     drag_row(ui, "Offset X (m):", &mut adj.offset_x, OFFSET_DRAG_SPEED, OFFSET_RANGE_M);
