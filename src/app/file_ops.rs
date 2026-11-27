@@ -9,6 +9,8 @@ use super::image_tab::ImageTab;
 use super::merge_view::{self, MergeMode, MergedMap};
 use super::status::Status;
 use super::{dialogs, Action, ActiveTab, HomoKuzelApp, FIRST_TAB_ID};
+use crate::geometry::CanvasTransform;
+use crate::georef;
 use crate::project::{self, JsonDocument, Project};
 use crate::track::{self, TrackLayout};
 use crate::warp;
@@ -227,7 +229,9 @@ impl HomoKuzelApp {
 
     // ----- Export -----------------------------------------------------------
 
-    fn export(&self, path: &Path) -> anyhow::Result<()> {
+    /// Renders and saves the visible map with georeference sidecars;
+    /// returns the canvas actually used.
+    fn export(&self, path: &Path) -> anyhow::Result<CanvasTransform> {
         let mut map = match self.active {
             ActiveTab::Image(i) => self.tabs[i].render(&self.settings, warp::EXPORT_MAX_CANVAS_DIM),
             ActiveTab::Merge => merge_view::render_layers(&self.tabs, &self.settings, warp::EXPORT_MAX_CANVAS_DIM),
@@ -236,8 +240,8 @@ impl HomoKuzelApp {
         if self.prefs.export_with_grid {
             warp::draw_grid_overlay(&mut map.image, &map.canvas);
         }
-        map.image.save(path)?;
-        Ok(())
+        georef::save_georeferenced_png(&map, path)?;
+        Ok(map.canvas)
     }
 
     pub(super) fn export_dialog(&mut self) {
@@ -252,7 +256,19 @@ impl HomoKuzelApp {
         let Some(path) = dialogs::save_png(title, self.start_dir().as_deref(), default_name) else { return };
         self.prefs.remember_file(&path);
         self.status = match self.export(&path) {
-            Ok(()) => Status::success(format!("Exported to {}", dialogs::display_name(&path))),
+            Ok(canvas) => {
+                let summary = format!(
+                    "Exported {} ({}x{} px @ {:.2} px/m) with georeference (.pgw, .georef.json)",
+                    dialogs::display_name(&path),
+                    canvas.width,
+                    canvas.height,
+                    canvas.pixels_per_meter
+                );
+                match georef::resolution_note(&canvas, self.settings.pixels_per_meter) {
+                    Some(note) => Status::warning(format!("{summary}; {note}")),
+                    None => Status::success(summary),
+                }
+            }
             Err(e) => Status::error(format!("Export failed: {e:#}")),
         };
     }

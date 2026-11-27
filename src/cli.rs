@@ -6,6 +6,7 @@ use anyhow::Context;
 use image::RgbaImage;
 
 use crate::calibration::{self, Calibration};
+use crate::georef;
 use crate::project::{self, ImageTabRecord, Project};
 use crate::track::{self, ConeKind, TrackLayout};
 use crate::warp::{self, MapLayer, RenderParams};
@@ -145,10 +146,13 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
     if with_grid {
         warp::draw_grid_overlay(&mut map.image, &map.canvas);
     }
-    map.image.save(output).with_context(|| format!("writing {}", output.display()))?;
+    georef::save_georeferenced_png(&map, output)?;
+    if let Some(note) = georef::resolution_note(&map.canvas, project.settings.pixels_per_meter) {
+        eprintln!("Warning: {note}");
+    }
 
     println!(
-        "Wrote {} ({}x{} px @ {:.2} px/m) from {} layers",
+        "Wrote {} ({}x{} px @ {:.2} px/m) from {} layers, with .pgw and .georef.json sidecars",
         output.display(),
         map.canvas.width,
         map.canvas.height,

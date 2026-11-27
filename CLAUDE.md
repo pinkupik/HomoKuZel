@@ -44,6 +44,8 @@ Pure logic (no egui; unit-tested):
 | `homography.rs` | `solve_homography` (normalized DLT, smallest eigenvector of AᵀA). It rejects non-finite input, a non-unique null space (duplicates) and a near-singular normalized H (collinear layouts). Also `rms_without_each` (outlier hint) |
 | `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
+| `georef.rs` | Georeference sidecars for exported PNGs (`.pgw` world file + `.georef.json`), `save_georeferenced_png` (used by GUI and CLI), `resolution_note` (warns when the size cap lowered px/m) |
+| `console.rs` | Windows: attach to the parent console for CLI runs (release builds use the GUI subsystem) |
 | `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it, `track`), legacy migration, `resolve_image_path` / `portable_image_path` |
 | `align.rs` | Automatic layer alignment: `prepare` renders each layer onto a shared grid (`GrayImage` + mask), `register_pair` (coarse NCC shift search, then Gauss–Newton on normalized intensities, coarse to fine), `solve_corrections` (one linear least-squares solve for all layers, anchor fixed), `align` |
 | `track.rs` | `TrackLayout` (cones by `ConeKind`, car `Pose`, start/finish `Line`s), `SimulatorMap` = the simulator JSON field for field (also how projects store the track), `relative_to_car`, `export_warnings`, `load_map`/`save_map`. Fixture: `tests/fixtures/sample_map.json` |
@@ -162,4 +164,5 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 ## Roadmap
 
 - Done: Phase 2 (horizon-aware calibration, range limit, overlay, outlier hint, shortcuts, preferences); Batch B (pinned pivot, visible-only rendering with draft quality, unsaved-changes guard, undo); track editor with simulator JSON import/export.
-- Ideas: auto-ordering cones into boundaries, measuring tool, multi-select, export georeference sidecar for PNGs, Windows console output for the CLI, EXIF orientation, caching `is_modified` instead of snapshotting every frame.
+- Ideas: EXIF orientation, caching `is_modified` instead of snapshotting every frame, feature-based (scale/rotation-invariant) matching for photos whose calibration is badly off.
+- Windows-only code can be type-checked locally with `cargo check --target x86_64-pc-windows-gnu`.

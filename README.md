@@ -42,6 +42,8 @@ cargo build --release
 # Headless export from a saved project
 ./target/release/homokuzel export project.json output.png --grid
 
+# (every exported PNG gets map.pgw + map.georef.json sidecars with its world position)
+
 # Write the project's track as a simulator map
 ./target/release/homokuzel export-track project.json map.json [--relative-to-car]
 ```

@@ -4,7 +4,9 @@ mod align;
 mod app;
 mod calibration;
 mod cli;
+mod console;
 mod geometry;
+mod georef;
 mod homography;
 mod project;
 mod track;
@@ -17,7 +19,11 @@ use cli::Command;
 const INITIAL_WINDOW_SIZE: [f32; 2] = [1400.0, 900.0];
 
 fn main() -> anyhow::Result<()> {
-    match cli::parse_args(std::env::args().skip(1)) {
+    let command = cli::parse_args(std::env::args().skip(1));
+    if !matches!(command, Ok(Command::Gui { .. })) {
+        console::attach_parent_console();
+    }
+    match command {
         Ok(Command::Gui { initial_file }) => run_gui(initial_file),
         Ok(Command::Export { project, output, with_grid }) => cli::run_export(&project, &output, with_grid),
         Ok(Command::ExportTrack { project, output, relative_to_car }) => {
