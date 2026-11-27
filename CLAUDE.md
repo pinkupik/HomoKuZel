@@ -60,7 +60,8 @@ GUI (`src/app/`):
 | `merge_view.rs` | `MergedMap` state, `render_layers`, map view, layer list and adjustment editor |
 | `toolbar.rs` | Top panel: buttons, px/m and margin, tab bar, status line. Returns `Action`s |
 | `viewport.rs` | `ImageViewport` (zoom about cursor, pan) and `ViewFrame` (screen â†” texture mapping). Used by every image view |
-| `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform`. `show()` = view + pan + optional overlay |
+| `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform` and `PreviewQuality`. `store()` reuses the texture; `show()` = view + pan + optional overlay |
+| `units.rs` | Display formatting of lengths (`format_cm`) |
 | `dialogs.rs` | rfd dialogs, `IMAGE_EXTENSIONS` (must match the `image` crate features in Cargo.toml), default file names |
 | `status.rs`, `theme.rs`, `assets.rs` | Typed status messages, colours and error thresholds, embedded logo and texture upload |
 
@@ -83,7 +84,8 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas â†
 
 - eframe 0.37 API: `App::ui(&mut self, ui, frame)`, `egui::Panel::{top,left,right}(..).show(ui, ..)`, `CentralPanel::default().show(ui, ..)`, `DragValue::range`, `Id::unique` (deterministic; `Id::new` is deprecated).
 - **Actions**: panels never open dialogs or change tabs. They return `Action`s, which `HomoKuzelApp::perform` executes after layout.
-- **Dirty flags**: an edit sets `tab.dirty` or `merged.dirty`. At the end of the frame, `recompute_dirty` recalibrates dirty tabs. The merged map is recomposited only while the Merge tab is visible, because exports render separately.
+- **Dirty flags**: an edit sets `tab.dirty` or `merged.dirty`. At the end of the frame, `recompute_dirty` recalibrates every dirty tab (cheap; the merge needs it) but **renders only what is visible**: the active tab's preview (`refresh_preview`, lazily, via `preview_stale`) or the merged map. Exports render separately.
+- **Preview quality**: while any pointer button is down, previews render at `PreviewQuality::Draft` (1024 px cap), then re-render at full quality on release (`needs_upgrade`). `MapPreview::store` reuses the GPU texture (`TextureHandle::set`) instead of allocating one per frame.
 - `open_image` (the user picks a new photo: points and views are reset) is deliberately separate from `attach_image` (pixels only, used when restoring a project). Don't merge them.
 - Tabs are addressed by index, so `close_tab` fixes up `active` and `selected_layer`. `ImageTab.id` exists only to keep texture names unique.
 - Status messages are typed (`Status::info/metric/success/warning/error`), and the colour comes from the kind. Each `ImageTab` keeps the status of its last recalibration (`status()`), shown when the tab is selected and in an empty preview.

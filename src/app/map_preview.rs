@@ -7,16 +7,70 @@ use super::overlay::{self, WorldView};
 use super::viewport::{ImageViewport, ViewFrame};
 use super::{assets, theme};
 use crate::geometry::CanvasTransform;
-use crate::warp::RenderedMap;
+use crate::warp::{self, RenderedMap};
+
+/// Canvas size cap while the user is dragging something: enough to judge the
+/// result in a side panel, a fraction of the full preview's per-frame cost.
+const DRAFT_PREVIEW_MAX_CANVAS_DIM: u32 = 1024;
+
+/// Resolution of a live preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewQuality {
+    /// Cheap render while a mouse button is held (dragging markers or values).
+    Draft,
+    Full,
+}
+
+impl PreviewQuality {
+    /// Draft while any pointer button is down, full otherwise.
+    pub fn for_current_input(ctx: &egui::Context) -> Self {
+        if ctx.input(|i| i.pointer.any_down()) {
+            Self::Draft
+        } else {
+            Self::Full
+        }
+    }
+
+    pub fn max_canvas_dim(self) -> u32 {
+        match self {
+            Self::Draft => DRAFT_PREVIEW_MAX_CANVAS_DIM,
+            Self::Full => warp::PREVIEW_MAX_CANVAS_DIM,
+        }
+    }
+}
 
 pub struct MapPreview {
     pub texture: TextureHandle,
     pub canvas: CanvasTransform,
+    pub quality: PreviewQuality,
 }
 
 impl MapPreview {
-    pub fn upload(ctx: &egui::Context, texture_name: impl Into<String>, map: &RenderedMap) -> Self {
-        Self { texture: assets::upload_rgba(ctx, texture_name, &map.image), canvas: map.canvas }
+    /// Stores a rendered map in `slot`, reusing the existing GPU texture
+    /// (one allocation per preview, not per frame).
+    pub fn store(
+        slot: &mut Option<Self>,
+        ctx: &egui::Context,
+        texture_name: impl Into<String>,
+        map: &RenderedMap,
+        quality: PreviewQuality,
+    ) {
+        match slot {
+            Some(preview) => {
+                assets::replace_rgba(&mut preview.texture, &map.image);
+                preview.canvas = map.canvas;
+                preview.quality = quality;
+            }
+            None => {
+                let texture = assets::upload_rgba(ctx, texture_name, &map.image);
+                *slot = Some(Self { texture, canvas: map.canvas, quality });
+            }
+        }
+    }
+
+    /// A draft that should be re-rendered now that full quality is wanted.
+    pub fn needs_upgrade(&self, wanted: PreviewQuality) -> bool {
+        self.quality == PreviewQuality::Draft && wanted == PreviewQuality::Full
     }
 
     /// Shows the map in a pannable, zoomable view, optionally with the

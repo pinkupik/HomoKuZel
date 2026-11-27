@@ -7,8 +7,9 @@ use egui::TextureHandle;
 use image::RgbaImage;
 
 use super::assets;
-use super::map_preview::MapPreview;
+use super::map_preview::{MapPreview, PreviewQuality};
 use super::status::Status;
+use super::units::format_cm;
 use super::viewport::ImageViewport;
 use super::RenderSettings;
 use crate::calibration::{self, Calibration, CalibrationError};
@@ -68,6 +69,8 @@ pub struct ImageTab {
     pub preview_view: ImageViewport,
     pub calibration: Option<Calibration>,
     pub preview: Option<MapPreview>,
+    /// The preview no longer matches the calibration or render settings.
+    preview_stale: bool,
     pub adjustment: LayerAdjustment,
     /// Points or settings changed; recalibrate at the end of the frame.
     pub dirty: bool,
@@ -89,6 +92,7 @@ impl ImageTab {
             preview_view: ImageViewport::default(),
             calibration: None,
             preview: None,
+            preview_stale: false,
             adjustment: LayerAdjustment::default(),
             dirty: false,
             status: Status::info(NO_IMAGE_HINT),
@@ -257,16 +261,31 @@ impl ImageTab {
         &self.status
     }
 
-    /// Recalibrates from the current points, refreshes the preview, and
-    /// returns (and remembers) the outcome.
-    pub fn recompute(&mut self, ctx: &egui::Context, settings: &RenderSettings) -> Status {
+    /// Recalibrates from the current points (cheap; needed by the merged map
+    /// even when this tab is hidden), marks the preview for re-rendering,
+    /// and returns (and remembers) the outcome.
+    pub fn recompute(&mut self, settings: &RenderSettings) -> Status {
         self.dirty = false;
-        self.status = self.recalibrate(ctx, settings);
+        self.preview_stale = true;
+        self.status = self.recalibrate(settings);
         self.status.clone()
     }
 
-    fn recalibrate(&mut self, ctx: &egui::Context, settings: &RenderSettings) -> Status {
-        self.preview = None;
+    /// Re-renders the birdseye preview if it is stale or a draft that should
+    /// now be full quality. Only worth calling for the visible tab.
+    pub fn refresh_preview(&mut self, ctx: &egui::Context, settings: &RenderSettings, quality: PreviewQuality) {
+        let needs_upgrade = self.preview.as_ref().is_some_and(|p| p.needs_upgrade(quality));
+        if !self.preview_stale && !needs_upgrade {
+            return;
+        }
+        self.preview_stale = false;
+        match self.render(settings, quality.max_canvas_dim()) {
+            Some(map) => MapPreview::store(&mut self.preview, ctx, format!("birdseye_{}", self.id), &map, quality),
+            None => self.preview = None,
+        }
+    }
+
+    fn recalibrate(&mut self, settings: &RenderSettings) -> Status {
         self.calibration = None;
 
         let Some(image) = &self.image else {
@@ -281,19 +300,8 @@ impl ImageTab {
             Err(e) => return Status::error(e.to_string()),
         }
 
-        let Some(map) = self.render(settings, warp::PREVIEW_MAX_CANVAS_DIM) else {
-            return Status::error("Failed to render preview.");
-        };
-        let preview = MapPreview::upload(ctx, format!("birdseye_{}", self.id), &map);
         let fit = &self.calibration.as_ref().expect("calibrated above").fit;
-        let status = Status::metric(format!(
-            "RMS error: {:.1} cm (max {:.1} cm) | {}",
-            fit.rms_error * 100.0,
-            fit.max_error * 100.0,
-            preview.describe(),
-        ));
-        self.preview = Some(preview);
-        status
+        Status::metric(format!("RMS error: {} (max {})", format_cm(fit.rms_error), format_cm(fit.max_error)))
     }
 }
 
@@ -398,11 +406,11 @@ mod tests {
         let ctx = egui::Context::default();
         let settings = RenderSettings { max_range_m: 2.0, ..RenderSettings::default() };
         let (mut tab, _) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
-        tab.recompute(&ctx, &settings);
+        tab.recompute(&settings);
         let pinned = tab.adjustment.pivot.expect("pivot pinned on first calibration");
 
         tab.add_point((190.0, 90.0), (19.0, -9.0)); // grows the range-limited extent
-        tab.recompute(&ctx, &settings);
+        tab.recompute(&settings);
         assert_ne!(tab.calibration.as_ref().unwrap().image_extent.center(), (pinned[0], pinned[1]));
         assert_eq!(tab.adjustment.pivot, Some(pinned));
         std::fs::remove_dir_all(dir).ok();

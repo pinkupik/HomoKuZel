@@ -19,6 +19,7 @@ mod shortcuts;
 mod status;
 mod theme;
 mod toolbar;
+mod units;
 mod viewport;
 
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use egui::TextureHandle;
 use crate::project::{DEFAULT_MARGIN_M, DEFAULT_MAX_RANGE_M, DEFAULT_PIXELS_PER_METER};
 use crate::warp::RenderParams;
 use image_tab::ImageTab;
+use map_preview::PreviewQuality;
 use merge_view::MergedMap;
 use preferences::Preferences;
 use status::Status;
@@ -177,15 +179,22 @@ impl HomoKuzelApp {
     fn recompute_dirty(&mut self, ctx: &egui::Context) -> Option<Status> {
         let mut status = None;
         for (i, tab) in self.tabs.iter_mut().enumerate().filter(|(_, t)| t.dirty) {
-            let tab_status = tab.recompute(ctx, &self.settings);
+            let tab_status = tab.recompute(&self.settings);
             self.merged.dirty = true;
             if self.active == ActiveTab::Image(i) {
                 status = Some(tab_status);
             }
         }
-        // The composite is only needed on screen; exports render their own.
-        if self.merged.dirty && self.active == ActiveTab::Merge {
-            status = Some(self.merged.recompute(ctx, &self.tabs, &self.settings));
+
+        // Rendering is the expensive part: only what is on screen, and only at
+        // draft resolution while the user is still dragging.
+        let quality = PreviewQuality::for_current_input(ctx);
+        match self.active {
+            ActiveTab::Image(i) => self.tabs[i].refresh_preview(ctx, &self.settings, quality),
+            ActiveTab::Merge if self.merged.needs_refresh(quality) => {
+                status = Some(self.merged.recompute(ctx, &self.tabs, &self.settings, quality));
+            }
+            ActiveTab::Merge => {}
         }
         status
     }

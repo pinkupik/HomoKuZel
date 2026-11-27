@@ -4,7 +4,7 @@
 use egui::{DragValue, RichText, Slider};
 
 use super::image_tab::ImageTab;
-use super::map_preview::MapPreview;
+use super::map_preview::{MapPreview, PreviewQuality};
 use super::status::Status;
 use super::theme;
 use super::viewport::ImageViewport;
@@ -35,10 +35,23 @@ pub struct MergedMap {
 }
 
 impl MergedMap {
-    pub fn recompute(&mut self, ctx: &egui::Context, tabs: &[ImageTab], settings: &RenderSettings) -> Status {
+    /// Whether the composite must be re-rendered to show `quality`.
+    pub fn needs_refresh(&self, quality: PreviewQuality) -> bool {
+        self.dirty || self.preview.as_ref().is_some_and(|p| p.needs_upgrade(quality))
+    }
+
+    pub fn recompute(
+        &mut self,
+        ctx: &egui::Context,
+        tabs: &[ImageTab],
+        settings: &RenderSettings,
+        quality: PreviewQuality,
+    ) -> Status {
         self.dirty = false;
-        let rendered = render_layers(tabs, settings, warp::PREVIEW_MAX_CANVAS_DIM);
-        self.preview = rendered.as_ref().map(|map| MapPreview::upload(ctx, MERGED_TEXTURE_NAME, map));
+        match render_layers(tabs, settings, quality.max_canvas_dim()) {
+            Some(map) => MapPreview::store(&mut self.preview, ctx, MERGED_TEXTURE_NAME, &map, quality),
+            None => self.preview = None,
+        }
         self.summary(tabs)
     }
 

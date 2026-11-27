@@ -6,6 +6,7 @@ use egui::{Align2, DragValue, FontId, Id, Pos2, RichText, TextureHandle, Vec2};
 use super::image_tab::{ImageTab, PendingPoint};
 use super::overlay;
 use super::theme;
+use super::units::format_cm;
 use super::viewport::ViewFrame;
 use super::Action;
 use crate::calibration::MIN_POINTS;
@@ -273,7 +274,7 @@ pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab) {
 
 fn error_cell(ui: &mut egui::Ui, error_m: Option<f64>) {
     match error_m {
-        Some(e) => ui.colored_label(theme::reprojection_error_color(e), format!("{:.1} cm", e * 100.0)),
+        Some(e) => ui.colored_label(theme::reprojection_error_color(e), format_cm(e)),
         None => ui.label("—"),
     };
 }
@@ -282,6 +283,9 @@ fn error_cell(ui: &mut egui::Ui, error_m: Option<f64>) {
 pub fn preview_panel(ui: &mut egui::Ui, tab: &mut ImageTab, show_grid: bool) {
     ui.horizontal(|ui| {
         ui.label("Live birdseye preview (scroll to zoom, drag to pan)");
+        if let Some(preview) = &tab.preview {
+            ui.weak(preview.describe());
+        }
         if ui.button("Fit").clicked() {
             tab.preview_view.reset();
         }
