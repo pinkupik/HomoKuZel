@@ -11,7 +11,7 @@ use super::viewport::ImageViewport;
 use super::RenderSettings;
 use crate::calibration::MIN_POINTS;
 use crate::project::LayerAdjustment;
-use crate::warp::{self, MapLayer, RenderedMap};
+use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
 
 const MERGED_TEXTURE_NAME: &str = "merged_map";
 const LAYER_LIST_MAX_HEIGHT: f32 = 180.0;
@@ -68,7 +68,7 @@ impl MergedMap {
 /// Composites every enabled, calibrated tab.
 pub fn render_layers(tabs: &[ImageTab], settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
     let layers: Vec<MapLayer> = tabs.iter().filter_map(ImageTab::map_layer).collect();
-    warp::render_map(&layers, &settings.params(max_canvas_dim))
+    warp::render_map(&layers, &RenderParams::new(settings, max_canvas_dim))
 }
 
 pub fn enabled_calibrated_count(tabs: &[ImageTab]) -> usize {

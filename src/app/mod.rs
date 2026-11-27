@@ -7,14 +7,17 @@
 //! map) is recomputed once at the end of the frame.
 
 pub mod assets;
+mod confirm;
 mod dialogs;
 mod file_ops;
+mod history;
 mod image_tab;
 mod image_view;
 mod map_preview;
 mod merge_view;
 mod overlay;
 mod preferences;
+mod session;
 mod shortcuts;
 mod status;
 mod theme;
@@ -26,8 +29,9 @@ use std::path::PathBuf;
 
 use egui::TextureHandle;
 
-use crate::project::{DEFAULT_MARGIN_M, DEFAULT_MAX_RANGE_M, DEFAULT_PIXELS_PER_METER};
-use crate::warp::RenderParams;
+use crate::project::Project;
+pub use crate::project::RenderSettings;
+use confirm::Confirmation;
 use image_tab::ImageTab;
 use map_preview::PreviewQuality;
 use merge_view::MergedMap;
@@ -39,29 +43,8 @@ const MERGE_PANEL_DEFAULT_WIDTH: f32 = 340.0;
 const MERGE_PANEL_MIN_WIDTH: f32 = 280.0;
 const FIRST_TAB_ID: usize = 1;
 
-/// Global render settings shared by every tab and the merged map.
-#[derive(Debug, Clone, Copy)]
-pub struct RenderSettings {
-    pub pixels_per_meter: f64,
-    pub margin_m: f64,
-    pub max_range_m: f64,
-}
-
-impl Default for RenderSettings {
-    fn default() -> Self {
-        Self {
-            pixels_per_meter: DEFAULT_PIXELS_PER_METER,
-            margin_m: DEFAULT_MARGIN_M,
-            max_range_m: DEFAULT_MAX_RANGE_M,
-        }
-    }
-}
-
-impl RenderSettings {
-    pub fn params(&self, max_canvas_dim: u32) -> RenderParams {
-        RenderParams { pixels_per_meter: self.pixels_per_meter, margin_m: self.margin_m, max_canvas_dim }
-    }
-}
+/// Application name, used for the window title and eframe's storage id.
+pub const APP_TITLE: &str = "HomoKuŽel";
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ActiveTab {
@@ -70,9 +53,11 @@ pub enum ActiveTab {
 }
 
 /// A user request raised during layout (or by a shortcut), executed afterwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     OpenImage,
+    /// Open a project or image, deciding by extension (e.g. a dropped file).
+    OpenFile(PathBuf),
     AddImageTab,
     CloseTab(usize),
     Select(ActiveTab),
@@ -82,6 +67,10 @@ pub enum Action {
     LoadProject,
     Export,
     SettingsChanged,
+    ClearPoints(usize),
+    Undo,
+    Redo,
+    Quit,
 }
 
 pub struct HomoKuzelApp {
@@ -94,24 +83,42 @@ pub struct HomoKuzelApp {
     merged: MergedMap,
     project_path: Option<PathBuf>,
     status: Status,
+    /// The project as last saved or loaded; "modified" is a difference from it.
+    saved_project: Project,
+    /// A destructive action waiting for the user to confirm it.
+    confirmation: Option<Confirmation>,
+    /// The user confirmed quitting; let the next close request through.
+    quit_confirmed: bool,
+    window_title: String,
 }
 
 impl HomoKuzelApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
+        let mut app = Self::with_preferences(&cc.egui_ctx, Preferences::load(cc.storage));
+        if let Some(path) = initial_file {
+            app.open_path(&cc.egui_ctx, &path);
+        }
+        app
+    }
+
+    /// A fresh, unmodified session (no window needed, so tests can use it).
+    fn with_preferences(ctx: &egui::Context, prefs: Preferences) -> Self {
         let mut app = Self {
-            logo: assets::logo_texture(&cc.egui_ctx),
+            logo: assets::logo_texture(ctx),
             tabs: vec![ImageTab::new(FIRST_TAB_ID)],
             next_tab_id: FIRST_TAB_ID + 1,
             active: ActiveTab::Image(0),
             settings: RenderSettings::default(),
-            prefs: Preferences::load(cc.storage),
+            prefs,
             merged: MergedMap::default(),
             project_path: None,
             status: Status::info("Load an image or project to begin."),
+            saved_project: Project::default(),
+            confirmation: None,
+            quit_confirmed: false,
+            window_title: String::new(),
         };
-        if let Some(path) = initial_file {
-            app.open_path(&cc.egui_ctx, &path);
-        }
+        app.mark_saved();
         app
     }
 
@@ -150,14 +157,17 @@ impl HomoKuzelApp {
     }
 
     fn awaiting_dialog_input(&self) -> bool {
-        self.tabs.iter().any(|t| t.pending.is_some())
+        self.confirmation.is_some() || self.tabs.iter().any(|t| t.pending.is_some())
     }
 
     // ----- Actions ----------------------------------------------------------
 
+    /// Executes an action unconditionally; see [`Self::request`] for the
+    /// guarded entry point.
     fn perform(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::OpenImage => self.open_image_dialog(ctx),
+            Action::OpenFile(path) => self.open_path(ctx, &path),
             Action::AddImageTab => self.add_image_tab_dialog(ctx),
             Action::CloseTab(i) => self.close_tab(i),
             Action::Select(tab) => self.select(tab),
@@ -169,6 +179,33 @@ impl HomoKuzelApp {
                 self.tabs.iter_mut().for_each(|t| t.dirty = true);
                 self.merged.dirty = true;
             }
+            Action::ClearPoints(i) => self.tabs[i].clear_points(),
+            Action::Undo => self.undo_redo(UndoDirection::Undo),
+            Action::Redo => self.undo_redo(UndoDirection::Redo),
+            Action::Quit => self.quit(ctx),
+        }
+    }
+
+    fn undo_redo(&mut self, direction: UndoDirection) {
+        let changed = match self.active {
+            ActiveTab::Image(i) => match direction {
+                UndoDirection::Undo => self.tabs[i].undo_points(),
+                UndoDirection::Redo => self.tabs[i].redo_points(),
+            },
+            ActiveTab::Merge => false,
+        };
+        if !changed {
+            self.status = Status::info(direction.nothing_to_do());
+        }
+    }
+
+    /// Records finished edits of the visible tab as undo steps. An edit is
+    /// still in progress while a pointer button is held or a text field has
+    /// focus, so a drag or a typed number becomes a single step.
+    fn observe_edits(&mut self, ctx: &egui::Context) {
+        let editing = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
+        if let ActiveTab::Image(i) = self.active {
+            self.tabs[i].observe_point_edits(editing);
         }
     }
 
@@ -211,14 +248,17 @@ impl HomoKuzelApp {
             .inner;
 
         let show_grid = self.prefs.show_view_grid;
-        egui::CentralPanel::default().show(ui, |ui| {
-            image_view::points_table(ui, tab);
-            ui.separator();
-            image_view::preview_panel(ui, tab, show_grid);
-        });
+        let table_action = egui::CentralPanel::default()
+            .show(ui, |ui| {
+                let table_action = image_view::points_table(ui, tab, index);
+                ui.separator();
+                image_view::preview_panel(ui, tab, show_grid);
+                table_action
+            })
+            .inner;
 
         image_view::point_entry_modal(ui.ctx(), tab);
-        action
+        action.or(table_action)
     }
 
     fn merge_tab_ui(&mut self, ui: &mut egui::Ui) {
@@ -239,26 +279,47 @@ impl HomoKuzelApp {
 impl eframe::App for HomoKuzelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_dropped_files(&ctx);
+        self.intercept_close(&ctx);
+        let mut actions = self.dropped_files(&ctx);
 
         // While a dialog waits for input, shortcuts must not act behind it.
-        let mut actions = if self.awaiting_dialog_input() { Vec::new() } else { shortcuts::pressed(&ctx) };
+        if !self.awaiting_dialog_input() {
+            actions.extend(shortcuts::pressed(&ctx));
+        }
         actions.extend(self.toolbar(ui));
         match self.active {
             ActiveTab::Image(i) => actions.extend(self.image_tab_ui(ui, i)),
             ActiveTab::Merge => self.merge_tab_ui(ui),
         }
         for action in actions {
-            self.perform(&ctx, action);
+            self.request(&ctx, action);
         }
+        self.confirmation_ui(&ctx);
 
+        self.observe_edits(&ctx);
         if let Some(status) = self.recompute_dirty(&ctx) {
             self.status = status;
         }
+        self.update_title(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.prefs.save(storage);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UndoDirection {
+    Undo,
+    Redo,
+}
+
+impl UndoDirection {
+    fn nothing_to_do(self) -> &'static str {
+        match self {
+            Self::Undo => "Nothing to undo.",
+            Self::Redo => "Nothing to redo.",
+        }
     }
 }
 

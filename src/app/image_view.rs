@@ -223,13 +223,14 @@ pub fn point_entry_modal(ctx: &egui::Context, tab: &mut ImageTab) {
 }
 
 /// Editable table of the tab's reference points with per-point error.
-pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab) {
+pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab, tab_index: usize) -> Option<Action> {
+    let mut action = None;
     ui.horizontal(|ui| {
         ui.label(format!("{} reference points", tab.points.len()));
         if !tab.points.is_empty()
             && ui.button("Clear all").on_hover_text("Delete all reference points for this tab").clicked()
         {
-            tab.clear_points();
+            action = Some(Action::ClearPoints(tab_index));
         }
     });
 
@@ -270,6 +271,7 @@ pub fn points_table(ui: &mut egui::Ui, tab: &mut ImageTab) {
     if let Some(i) = to_delete {
         tab.remove_point(i);
     }
+    action
 }
 
 fn error_cell(ui: &mut egui::Ui, error_m: Option<f64>) {

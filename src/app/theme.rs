@@ -27,3 +27,6 @@ pub fn reprojection_error_color(error_m: f64) -> Color32 {
         ERROR
     }
 }
+
+/// Vertical gap between blocks inside dialogs.
+pub const DIALOG_SPACING: f32 = 8.0;

@@ -42,7 +42,7 @@ fn setting_field(ui: &mut egui::Ui, field: &SettingField, value: &mut f64) -> bo
 }
 
 /// Hover text with the action's keyboard shortcut appended, if it has one.
-fn hint_with_shortcut(ui: &egui::Ui, hint: &str, action: Action) -> String {
+fn hint_with_shortcut(ui: &egui::Ui, hint: &str, action: &Action) -> String {
     match shortcuts::shortcut_for(action) {
         Some(shortcut) => format!("{hint} ({})", ui.ctx().format_shortcut(&shortcut)),
         None => hint.to_string(),
@@ -75,7 +75,7 @@ impl HomoKuzelApp {
                 ("Load Project...", "Load a saved calibration project (.json)", Action::LoadProject),
             ];
             for (label, hint, action) in buttons {
-                if ui.button(label).on_hover_text(hint_with_shortcut(ui, hint, action)).clicked() {
+                if ui.button(label).on_hover_text(hint_with_shortcut(ui, hint, &action)).clicked() {
                     actions.push(action);
                 }
             }
@@ -99,7 +99,7 @@ impl HomoKuzelApp {
                 ActiveTab::Image(_) => ("Export Birdseye...", "Export full-resolution rectified PNG of this image"),
                 ActiveTab::Merge => ("Export Merged Map...", "Export full-resolution merged composite PNG"),
             };
-            let hint = hint_with_shortcut(ui, hint, Action::Export);
+            let hint = hint_with_shortcut(ui, hint, &Action::Export);
             if ui.add_enabled(self.can_export(), egui::Button::new(label)).on_hover_text(hint).clicked() {
                 actions.push(Action::Export);
             }

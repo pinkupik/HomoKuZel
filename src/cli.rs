@@ -77,7 +77,7 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
     let tabs: Vec<CalibratedTab> = project
         .tabs
         .iter()
-        .filter_map(|record| match calibrate_tab(project_file, record, project.max_range_m) {
+        .filter_map(|record| match calibrate_tab(project_file, record, project.settings.max_range_m) {
             Ok(tab) => Some(tab),
             Err(e) => {
                 eprintln!("Skipping tab '{}': {e:#}", record.name);
@@ -91,11 +91,7 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
         .map(|t| MapLayer { src: &t.image, calibration: &t.calibration, adjustment: t.record.adjustment.clone() })
         .collect();
 
-    let params = RenderParams {
-        pixels_per_meter: project.pixels_per_meter,
-        margin_m: project.margin_m,
-        max_canvas_dim: warp::EXPORT_MAX_CANVAS_DIM,
-    };
+    let params = RenderParams::new(&project.settings, warp::EXPORT_MAX_CANVAS_DIM);
     let mut map = warp::render_map(&layers, &params)
         .context("No enabled, calibrated layers to export (each needs an image and >= 4 points)")?;
     if with_grid {

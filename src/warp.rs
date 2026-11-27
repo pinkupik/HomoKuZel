@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use crate::calibration::Calibration;
 use crate::geometry::{grid_multiples, grid_step, transform_point, CanvasTransform, ForwardProjection, WorldExtent};
-use crate::project::LayerAdjustment;
+use crate::project::{LayerAdjustment, RenderSettings};
 
 /// Canvas size cap for interactive previews (keeps re-rendering responsive).
 pub const PREVIEW_MAX_CANVAS_DIM: u32 = 3000;
@@ -37,6 +37,12 @@ pub struct RenderParams {
     pub pixels_per_meter: f64,
     pub margin_m: f64,
     pub max_canvas_dim: u32,
+}
+
+impl RenderParams {
+    pub fn new(settings: &RenderSettings, max_canvas_dim: u32) -> Self {
+        Self { pixels_per_meter: settings.pixels_per_meter, margin_m: settings.margin_m, max_canvas_dim }
+    }
 }
 
 /// One calibrated image placed on the shared world canvas.

@@ -13,7 +13,7 @@ pub const DEFAULT_MARGIN_M: f64 = 4.0;
 /// How far beyond its reference points a photo is rendered by default.
 pub const DEFAULT_MAX_RANGE_M: f64 = 100.0;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PointRecord {
     pub label: String,
     pub pixel_u: f64,
@@ -66,7 +66,7 @@ impl LayerAdjustment {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageTabRecord {
     /// Display name; empty means "derive one" (see the GUI's tab restore).
     #[serde(default)]
@@ -79,33 +79,39 @@ pub struct ImageTabRecord {
     pub adjustment: LayerAdjustment,
 }
 
-fn default_ppm() -> f64 {
-    DEFAULT_PIXELS_PER_METER
-}
-fn default_margin() -> f64 {
-    DEFAULT_MARGIN_M
-}
-fn default_max_range() -> f64 {
-    DEFAULT_MAX_RANGE_M
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Project {
-    #[serde(default)]
-    pub tabs: Vec<ImageTabRecord>,
-    #[serde(default = "default_ppm")]
+/// Render settings shared by every tab, the merged map and exports.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderSettings {
     pub pixels_per_meter: f64,
-    #[serde(default = "default_margin")]
     pub margin_m: f64,
     /// Each photo is rendered at most this far (metres) beyond the bounding
     /// box of its reference points.
-    #[serde(default = "default_max_range")]
     pub max_range_m: f64,
+}
 
-    // Legacy single-image fields (for backward compatibility)
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            pixels_per_meter: DEFAULT_PIXELS_PER_METER,
+            margin_m: DEFAULT_MARGIN_M,
+            max_range_m: DEFAULT_MAX_RANGE_M,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Project {
     #[serde(default)]
+    pub tabs: Vec<ImageTabRecord>,
+    /// Stored as top-level `pixels_per_meter`, `margin_m`, `max_range_m`.
+    #[serde(flatten)]
+    pub settings: RenderSettings,
+
+    // Legacy single-image fields: read for migration, never written.
+    #[serde(default, skip_serializing)]
     pub image_path: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub points: Option<Vec<PointRecord>>,
 }
 
@@ -197,9 +203,7 @@ mod tests {
         assert_eq!(project.tabs.len(), 1);
         assert_eq!(project.tabs[0].name, "photo.jpg");
         assert_eq!(project.tabs[0].points.len(), 1);
-        assert_eq!(project.pixels_per_meter, DEFAULT_PIXELS_PER_METER);
-        assert_eq!(project.margin_m, DEFAULT_MARGIN_M);
-        assert_eq!(project.max_range_m, DEFAULT_MAX_RANGE_M);
+        assert_eq!(project.settings, RenderSettings::default());
         assert!(project.tabs[0].adjustment.enabled);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -215,15 +219,14 @@ mod tests {
                 points: vec![],
                 adjustment: LayerAdjustment { rotation_deg: 120.0, ..LayerAdjustment::default() },
             }],
-            pixels_per_meter: 12.0,
-            margin_m: 1.5,
-            max_range_m: 3000.0,
-            image_path: None,
-            points: None,
+            settings: RenderSettings { pixels_per_meter: 12.0, margin_m: 1.5, max_range_m: 3000.0 },
+            ..Project::default()
         };
         project.save(&file).unwrap();
         let loaded = Project::load(&file).unwrap();
-        assert_eq!(loaded.max_range_m, 3000.0);
+        assert_eq!(loaded, project, "save/load must round-trip exactly");
+        let json = std::fs::read_to_string(&file).unwrap();
+        assert!(json.contains("\"max_range_m\"") && !json.contains("\"points\": null"), "{json}");
         assert_eq!(loaded.tabs[0].adjustment.rotation_deg, 120.0);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file must be renamed away");
         std::fs::remove_dir_all(dir).ok();

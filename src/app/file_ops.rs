@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use super::image_tab::ImageTab;
 use super::merge_view::{self, MergedMap};
 use super::status::Status;
-use super::{dialogs, ActiveTab, HomoKuzelApp, RenderSettings, FIRST_TAB_ID};
+use super::{dialogs, Action, ActiveTab, HomoKuzelApp, FIRST_TAB_ID};
 use crate::project::Project;
 use crate::warp;
 
@@ -73,27 +73,18 @@ impl HomoKuzelApp {
         self.open_image_in(ctx, index, &path);
     }
 
-    pub(super) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        for path in dropped {
-            self.open_path(ctx, &path);
-        }
+    /// Files dropped onto the window, as (confirmable) open actions.
+    pub(super) fn dropped_files(&self, ctx: &egui::Context) -> Vec<Action> {
+        ctx.input(|i| i.raw.dropped_files.iter().map(|f| Action::OpenFile(f.path().to_path_buf())).collect())
     }
 
     // ----- Projects ---------------------------------------------------------
 
     fn write_project(&mut self, path: &Path) -> anyhow::Result<()> {
-        let project = Project {
-            tabs: self.tabs.iter().map(|t| t.to_record(path)).collect(),
-            pixels_per_meter: self.settings.pixels_per_meter,
-            margin_m: self.settings.margin_m,
-            max_range_m: self.settings.max_range_m,
-            image_path: None,
-            points: None,
-        };
-        project.save(path)?;
+        self.project_snapshot(path).save(path)?;
         self.project_path = Some(path.to_path_buf());
         self.prefs.remember_file(path);
+        self.mark_saved();
         Ok(())
     }
 
@@ -149,17 +140,15 @@ impl HomoKuzelApp {
             self.push_tab();
         }
 
-        self.settings = RenderSettings {
-            pixels_per_meter: project.pixels_per_meter,
-            margin_m: project.margin_m,
-            max_range_m: project.max_range_m,
-        };
+        self.settings = project.settings;
         self.project_path = Some(path.to_path_buf());
         self.prefs.remember_file(path);
         self.merged = MergedMap { dirty: true, ..MergedMap::default() };
         self.active = ActiveTab::Image(0);
-        // Recalibrate now so the load summary isn't replaced by a per-tab status.
+        // Recalibrate now so the load summary isn't replaced by a per-tab
+        // status; that also pins alignment pivots, which belong to the baseline.
         self.recompute_dirty(ctx);
+        self.mark_saved();
         Ok(warnings)
     }
 

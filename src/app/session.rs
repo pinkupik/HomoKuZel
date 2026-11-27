@@ -1,0 +1,158 @@
+//! Protecting the user's work: unsaved-change tracking, confirmation of
+//! destructive actions, intercepting window close, and the window title.
+//!
+//! "Modified" is derived, not flagged: the current project record is compared
+//! with the one last saved or loaded, so no edit can forget to mark it.
+
+use std::path::Path;
+
+use super::confirm::{self, Choice, Confirmation};
+use super::{dialogs, Action, ActiveTab, HomoKuzelApp, APP_TITLE};
+use crate::project::Project;
+
+const UNSAVED_PROJECT_NAME: &str = "untitled";
+const MODIFIED_MARKER: &str = " *";
+
+impl HomoKuzelApp {
+    /// The session as a project record, with image paths made portable
+    /// relative to the current project file (if any).
+    pub(super) fn project_snapshot(&self, project_file: &Path) -> Project {
+        Project {
+            tabs: self.tabs.iter().map(|t| t.to_record(project_file)).collect(),
+            settings: self.settings,
+            ..Project::default()
+        }
+    }
+
+    fn current_project_file(&self) -> &Path {
+        self.project_path.as_deref().unwrap_or(Path::new(""))
+    }
+
+    /// Makes the current state the "saved" baseline.
+    pub(super) fn mark_saved(&mut self) {
+        self.saved_project = self.project_snapshot(self.current_project_file());
+    }
+
+    pub(super) fn is_modified(&self) -> bool {
+        self.project_snapshot(self.current_project_file()) != self.saved_project
+    }
+
+    /// Why `action` needs confirming, if carrying it out would discard work.
+    fn confirmation_for(&self, action: &Action) -> Option<Confirmation> {
+        let discard =
+            |message: String| Some(Confirmation { message, confirm_label: "Discard", action: action.clone() });
+        let unsaved = || discard("You have unsaved changes. They will be lost.".to_string());
+        match action {
+            Action::LoadProject | Action::Quit if self.is_modified() => unsaved(),
+            Action::OpenFile(path) if dialogs::is_project_file(path) && self.is_modified() => unsaved(),
+            Action::CloseTab(i) => self.tabs.get(*i).filter(|t| !t.points.is_empty()).and_then(|t| {
+                discard(format!("Close \"{}\"? Its {} reference points will be lost.", t.name, t.points.len()))
+            }),
+            Action::ClearPoints(i) => self
+                .tabs
+                .get(*i)
+                .filter(|t| !t.points.is_empty())
+                .and_then(|t| discard(format!("Delete all {} reference points of \"{}\"?", t.points.len(), t.name))),
+            Action::OpenImage => match self.active {
+                ActiveTab::Image(i) if !self.tabs[i].points.is_empty() => discard(format!(
+                    "Replace the photo in \"{}\"? Its {} reference points belong to the current photo and will \
+                     be deleted. (Use \"+ Add Image\" to add another photo instead.)",
+                    self.tabs[i].name,
+                    self.tabs[i].points.len()
+                )),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Carries out `action`, first asking for confirmation if it would
+    /// discard work.
+    pub(super) fn request(&mut self, ctx: &egui::Context, action: Action) {
+        match self.confirmation_for(&action) {
+            Some(confirmation) => self.confirmation = Some(confirmation),
+            None => self.perform(ctx, action),
+        }
+    }
+
+    /// Shows a pending confirmation and acts on the answer.
+    pub(super) fn confirmation_ui(&mut self, ctx: &egui::Context) {
+        let Some(confirmation) = &self.confirmation else { return };
+        match confirm::show(ctx, confirmation) {
+            Some(Choice::Confirmed) => {
+                let action = self.confirmation.take().expect("checked above").action;
+                self.perform(ctx, action);
+            }
+            Some(Choice::Cancelled) => self.confirmation = None,
+            None => {}
+        }
+    }
+
+    /// Turns a window-close request into a confirmable [`Action::Quit`].
+    pub(super) fn intercept_close(&mut self, ctx: &egui::Context) {
+        if self.quit_confirmed || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.is_modified() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request(ctx, Action::Quit);
+        }
+    }
+
+    pub(super) fn quit(&mut self, ctx: &egui::Context) {
+        self.quit_confirmed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Keeps the window title as "<project>[ *] — HomoKuŽel".
+    pub(super) fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self.project_path.as_deref().map_or_else(|| UNSAVED_PROJECT_NAME.to_string(), dialogs::display_name);
+        let marker = if self.is_modified() { MODIFIED_MARKER } else { "" };
+        let title = format!("{name}{marker} — {APP_TITLE}");
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::preferences::Preferences;
+
+    fn app() -> HomoKuzelApp {
+        HomoKuzelApp::with_preferences(&egui::Context::default(), Preferences::default())
+    }
+
+    #[test]
+    fn modified_is_derived_from_the_saved_baseline() {
+        let mut app = app();
+        assert!(!app.is_modified(), "a fresh session has nothing to lose");
+        app.tabs[0].add_point((1.0, 2.0), (3.0, 4.0));
+        assert!(app.is_modified());
+        app.mark_saved();
+        assert!(!app.is_modified());
+        app.settings.max_range_m += 1.0;
+        assert!(app.is_modified(), "settings are part of the project");
+    }
+
+    #[test]
+    fn only_destructive_actions_ask_for_confirmation() {
+        let mut app = app();
+        app.push_tab();
+        assert!(app.is_modified(), "a new tab is part of the project");
+        app.mark_saved();
+        assert!(app.confirmation_for(&Action::LoadProject).is_none(), "nothing unsaved yet");
+        assert!(app.confirmation_for(&Action::CloseTab(1)).is_none(), "empty tab");
+
+        app.tabs[1].add_point((1.0, 2.0), (3.0, 4.0));
+        assert!(app.confirmation_for(&Action::CloseTab(1)).is_some());
+        assert!(app.confirmation_for(&Action::ClearPoints(1)).is_some());
+        assert!(app.confirmation_for(&Action::LoadProject).is_some());
+        assert!(app.confirmation_for(&Action::Quit).is_some());
+        assert!(app.confirmation_for(&Action::OpenFile("x.json".into())).is_some());
+        assert!(app.confirmation_for(&Action::OpenFile("x.png".into())).is_none(), "images open in a free tab");
+        assert!(app.confirmation_for(&Action::SaveProject).is_none());
+    }
+}

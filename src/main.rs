@@ -12,7 +12,6 @@ use std::path::PathBuf;
 
 use cli::Command;
 
-const APP_NAME: &str = "HomoKuŽel";
 const INITIAL_WINDOW_SIZE: [f32; 2] = [1400.0, 900.0];
 
 fn main() -> anyhow::Result<()> {
@@ -31,12 +30,16 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_gui(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size(INITIAL_WINDOW_SIZE).with_title(APP_NAME);
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size(INITIAL_WINDOW_SIZE).with_title(app::APP_TITLE);
     if let Some(icon) = app::assets::window_icon() {
         viewport = viewport.with_icon(icon);
     }
 
     let native_options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(APP_NAME, native_options, Box::new(|cc| Ok(Box::new(app::HomoKuzelApp::new(cc, initial_file)))))
-        .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+    eframe::run_native(
+        app::APP_TITLE,
+        native_options,
+        Box::new(|cc| Ok(Box::new(app::HomoKuzelApp::new(cc, initial_file)))),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }

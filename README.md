@@ -59,7 +59,8 @@ cargo build --release
 - **Right-click** a marker to delete it
 - **Fit** button resets the view
 - Map views show a metric grid, the world axes and the cursor's world coordinates (toggle **View grid**)
-- Shortcuts: Ctrl+O open image, Ctrl+T add image tab, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+L load project, Ctrl+E export
+- Shortcuts: Ctrl+O open image, Ctrl+T add image tab, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+L load project, Ctrl+E export, Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo
+- Unsaved changes are marked with `*` in the title. Loading, quitting, closing a tab with points, clearing points and replacing a calibrated photo all ask before discarding work
 
 ### Accuracy hints
 

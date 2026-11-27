@@ -44,13 +44,16 @@ Pure logic (no egui; unit-tested):
 | `homography.rs` | `solve_homography` (normalized DLT, smallest eigenvector of AᵀA). It rejects non-finite input, a non-unique null space (duplicates) and a near-singular normalized H (collinear layouts). Also `rms_without_each` (outlier hint) |
 | `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
-| `project.rs` | Serde project format, legacy migration, `resolve_image_path` / `portable_image_path` |
+| `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it), legacy migration, `resolve_image_path` / `portable_image_path` |
 
 GUI (`src/app/`):
 
 | File | Role |
 |---|---|
-| `mod.rs` | `HomoKuzelApp`, `RenderSettings`, `ActiveTab`, `Action`. Tab management, `perform`, `recompute_dirty`, the frame layout, `App::save` |
+| `mod.rs` | `HomoKuzelApp`, `ActiveTab`, `Action`. Tab management, `perform`, undo dispatch, `recompute_dirty`, the frame layout, `App::save` |
+| `session.rs` | Protecting work: `project_snapshot`, `is_modified`, `confirmation_for`, `request`, close interception, window title |
+| `confirm.rs` | The "discard work?" modal |
+| `history.rs` | Generic snapshot undo/redo (`History<T>`) |
 | `file_ops.rs` | Open, save, load and export flows, plus dialog start directories |
 | `preferences.rs` | Per-user `Preferences` (grid toggles, last directory) persisted through eframe storage |
 | `shortcuts.rs` | One table mapping keys → `Action`, used for both input handling and tooltips |
@@ -83,7 +86,9 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 ## GUI architecture
 
 - eframe 0.37 API: `App::ui(&mut self, ui, frame)`, `egui::Panel::{top,left,right}(..).show(ui, ..)`, `CentralPanel::default().show(ui, ..)`, `DragValue::range`, `Id::unique` (deterministic; `Id::new` is deprecated).
-- **Actions**: panels never open dialogs or change tabs. They return `Action`s, which `HomoKuzelApp::perform` executes after layout.
+- **Actions**: panels never open dialogs or change tabs. They return `Action`s (dropped files too, as `Action::OpenFile`), which go through `HomoKuzelApp::request` after layout. `request` asks for confirmation (`session::confirmation_for`) when the action would discard work; `perform` executes unconditionally.
+- **Unsaved changes** are derived: `is_modified()` compares `project_snapshot()` with `saved_project`, the baseline taken on save, load and startup. Never add a manual "modified" flag. The window title shows `*`, and closing the window with unsaved changes is intercepted (`CancelClose`, then a confirmable `Action::Quit`).
+- **Undo** uses `history::History<T>`, which stores snapshots. `observe(current, editing)` runs once per frame and records a step when a gesture ends (no pointer button held, no text field focused). Every edit is therefore covered without per-site bookkeeping. Point edits have per-tab history; Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y yield to a focused text field.
 - **Dirty flags**: an edit sets `tab.dirty` or `merged.dirty`. At the end of the frame, `recompute_dirty` recalibrates every dirty tab (cheap; the merge needs it) but **renders only what is visible**: the active tab's preview (`refresh_preview`, lazily, via `preview_stale`) or the merged map. Exports render separately.
 - **Preview quality**: while any pointer button is down, previews render at `PreviewQuality::Draft` (1024 px cap), then re-render at full quality on release (`needs_upgrade`). `MapPreview::store` reuses the GPU texture (`TextureHandle::set`) instead of allocating one per frame.
 - `open_image` (the user picks a new photo: points and views are reset) is deliberately separate from `attach_image` (pixels only, used when restoring a project). Don't merge them.

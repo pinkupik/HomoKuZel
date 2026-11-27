@@ -7,6 +7,7 @@ use egui::TextureHandle;
 use image::RgbaImage;
 
 use super::assets;
+use super::history::History;
 use super::map_preview::{MapPreview, PreviewQuality};
 use super::status::Status;
 use super::units::format_cm;
@@ -14,7 +15,7 @@ use super::viewport::ImageViewport;
 use super::RenderSettings;
 use crate::calibration::{self, Calibration, CalibrationError};
 use crate::project::{self, ImageTabRecord, LayerAdjustment, PointRecord};
-use crate::warp::{self, MapLayer, RenderedMap};
+use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
 
 const POINT_LABEL_PREFIX: &str = "P";
 const TITLE_MAX_CHARS: usize = 18;
@@ -76,6 +77,7 @@ pub struct ImageTab {
     pub dirty: bool,
     /// Outcome of the last recalibration, shown when the tab is selected.
     status: Status,
+    point_history: History<Vec<PointRecord>>,
 }
 
 impl ImageTab {
@@ -96,6 +98,7 @@ impl ImageTab {
             adjustment: LayerAdjustment::default(),
             dirty: false,
             status: Status::info(NO_IMAGE_HINT),
+            point_history: History::new(Vec::new()),
         }
     }
 
@@ -113,6 +116,7 @@ impl ImageTab {
             tab.name = record.name;
         }
         tab.points = record.points;
+        tab.point_history.reset(tab.points.clone());
         tab.adjustment = record.adjustment;
         tab.dirty = true;
 
@@ -139,6 +143,7 @@ impl ImageTab {
         self.attach_image(ctx, path)?;
         self.name = file_name_or(path, &self.name);
         self.points.clear();
+        self.point_history.reset(Vec::new());
         self.pending = None;
         self.dragging = None;
         self.calibration = None;
@@ -220,6 +225,30 @@ impl ImageTab {
         self.dirty = true;
     }
 
+    /// Records finished point edits as undo steps (see [`History::observe`]).
+    pub fn observe_point_edits(&mut self, editing: bool) {
+        self.point_history.observe(&self.points, editing);
+    }
+
+    /// Restores the previous points; `false` if there was nothing to undo.
+    pub fn undo_points(&mut self) -> bool {
+        let restored = self.point_history.undo(&self.points);
+        self.restore_points(restored)
+    }
+
+    pub fn redo_points(&mut self) -> bool {
+        let restored = self.point_history.redo(&self.points);
+        self.restore_points(restored)
+    }
+
+    fn restore_points(&mut self, restored: Option<Vec<PointRecord>>) -> bool {
+        let Some(points) = restored else { return false };
+        self.points = points;
+        self.dragging = None;
+        self.dirty = true;
+        true
+    }
+
     pub fn remove_point(&mut self, index: usize) {
         self.points.remove(index);
         self.dragging = None;
@@ -244,7 +273,7 @@ impl ImageTab {
     /// Renders this tab alone, ignoring its merge adjustment.
     pub fn render(&self, settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
         let layer = MapLayer { adjustment: LayerAdjustment::default(), ..self.map_layer()? };
-        warp::render_map(&[layer], &settings.params(max_canvas_dim))
+        warp::render_map(&[layer], &RenderParams::new(settings, max_canvas_dim))
     }
 
     /// Fixes the alignment pivot at the current extent centre the first time
@@ -414,6 +443,24 @@ mod tests {
         assert_ne!(tab.calibration.as_ref().unwrap().image_extent.center(), (pinned[0], pinned[1]));
         assert_eq!(tab.adjustment.pivot, Some(pinned));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn point_edits_can_be_undone_and_redone() {
+        let mut tab = ImageTab::new(1);
+        tab.add_point((1.0, 1.0), (0.0, 0.0));
+        tab.observe_point_edits(false);
+        tab.add_point((2.0, 2.0), (1.0, 1.0));
+        tab.observe_point_edits(false);
+
+        assert!(tab.undo_points());
+        assert_eq!(tab.points.len(), 1);
+        assert!(tab.undo_points());
+        assert!(tab.points.is_empty());
+        assert!(!tab.undo_points(), "nothing left to undo");
+        assert!(tab.redo_points());
+        assert_eq!(tab.points.len(), 1);
+        assert!(tab.dirty, "restored points must be recalibrated");
     }
 
     #[test]
