@@ -1,9 +1,14 @@
-//! Project file: the source image path plus every correspondence point, so a
-//! calibration session can be saved and reopened (or fed to the headless CLI
-//! export in `main.rs`).
+//! Project file: every image tab (source photo path, correspondence points,
+//! merge alignment) plus global render settings, so a calibration session can
+//! be saved and reopened or fed to the headless CLI export.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+use crate::homography::Correspondence;
+
+pub const DEFAULT_PIXELS_PER_METER: f64 = 25.0;
+pub const DEFAULT_MARGIN_M: f64 = 4.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PointRecord {
@@ -12,6 +17,12 @@ pub struct PointRecord {
     pub pixel_v: f64,
     pub world_x: f64,
     pub world_y: f64,
+}
+
+impl PointRecord {
+    pub fn correspondence(&self) -> Correspondence {
+        Correspondence { pixel: (self.pixel_u, self.pixel_v), world: (self.world_x, self.world_y) }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,14 +53,7 @@ fn default_opacity() -> f32 {
 
 impl Default for LayerAdjustment {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            rotation_deg: 0.0,
-            scale: 1.0,
-            opacity: 1.0,
-        }
+        Self { enabled: true, offset_x: 0.0, offset_y: 0.0, rotation_deg: 0.0, scale: 1.0, opacity: 1.0 }
     }
 }
 
@@ -65,10 +69,10 @@ pub struct ImageTabRecord {
 }
 
 fn default_ppm() -> f64 {
-    25.0
+    DEFAULT_PIXELS_PER_METER
 }
 fn default_margin() -> f64 {
-    4.0
+    DEFAULT_MARGIN_M
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,3 +120,77 @@ impl Project {
     }
 }
 
+/// Resolves an image path stored in a project file. Absolute paths are used
+/// as-is; relative paths are tried against the project's directory first and
+/// then the current working directory (for projects written by older versions,
+/// which stored paths verbatim).
+pub fn resolve_image_path(project_file: &Path, image_path: &Path) -> PathBuf {
+    if image_path.is_absolute() {
+        return image_path.to_path_buf();
+    }
+    project_file
+        .parent()
+        .map(|dir| dir.join(image_path))
+        .filter(|candidate| candidate.exists())
+        .unwrap_or_else(|| image_path.to_path_buf())
+}
+
+/// Path to store in a project file: relative to the project's directory when
+/// the image lives inside it (so the folder can be moved or shared), otherwise
+/// unchanged.
+pub fn portable_image_path(project_file: &Path, image_path: &Path) -> PathBuf {
+    project_file
+        .parent()
+        .and_then(|dir| image_path.strip_prefix(dir).ok())
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| image_path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("homokuzel_test_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_single_image_project_migrates_to_one_tab() {
+        let dir = temp_dir("legacy");
+        let file = dir.join("legacy.json");
+        std::fs::write(
+            &file,
+            r#"{"image_path":"photo.jpg","points":[{"label":"P1","pixel_u":1,"pixel_v":2,"world_x":3,"world_y":4}]}"#,
+        )
+        .unwrap();
+
+        let project = Project::load(&file).unwrap();
+        assert_eq!(project.tabs.len(), 1);
+        assert_eq!(project.tabs[0].name, "photo.jpg");
+        assert_eq!(project.tabs[0].points.len(), 1);
+        assert_eq!(project.pixels_per_meter, DEFAULT_PIXELS_PER_METER);
+        assert_eq!(project.margin_m, DEFAULT_MARGIN_M);
+        assert!(project.tabs[0].adjustment.enabled);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn image_paths_are_stored_relative_and_resolved_against_project_dir() {
+        let dir = temp_dir("paths");
+        let project_file = dir.join("track.json");
+        let image = dir.join("photos").join("a.jpg");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&image, b"").unwrap();
+
+        let stored = portable_image_path(&project_file, &image);
+        assert_eq!(stored, Path::new("photos").join("a.jpg"));
+        assert_eq!(resolve_image_path(&project_file, &stored), image);
+
+        let outside = Path::new("/elsewhere/b.jpg");
+        assert_eq!(portable_image_path(&project_file, outside), outside);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

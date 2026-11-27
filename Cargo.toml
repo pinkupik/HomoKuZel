@@ -2,22 +2,22 @@
 name = "homokuzel"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.95"
 
 [[bin]]
 name = "homokuzel"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.27", default-features = false, features = ["default_fonts", "glow", "persistence", "x11"] }
-egui = "0.27"
-image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
-nalgebra = "0.32"
-rayon = "1.8"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+egui = "0.37"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tiff"] }
+nalgebra = "0.35"
+rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-rfd = "0.14"
+rfd = "0.18"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

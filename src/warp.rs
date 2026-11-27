@@ -1,130 +1,164 @@
-//! Warps a source image into a metrically-correct birdseye canvas given an
-//! image->world homography, using inverse mapping (canvas pixel -> world ->
-//! image pixel) with bilinear sampling. Parallelized over output rows with
-//! rayon so it stays interactive as points are edited.
+//! Renders calibrated images onto a metric top-down canvas.
+//!
+//! Every output pixel is inverse-mapped (canvas -> global world -> layer-local
+//! world -> source image) and bilinearly sampled; layers are blended with the
+//! "over" operator in tab order. Rendering is parallelised over rows with rayon
+//! so the live preview keeps up while points are being dragged.
 
 use image::{Rgba, RgbaImage};
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::Matrix3;
 use rayon::prelude::*;
 
-#[derive(Debug, Clone, Copy)]
-pub struct WorldExtent {
-    pub x_min: f64,
-    pub x_max: f64,
-    pub y_min: f64,
-    pub y_max: f64,
-}
+use crate::calibration::Calibration;
+use crate::geometry::{transform_point, CanvasTransform, WorldExtent};
+use crate::project::LayerAdjustment;
 
-pub struct BirdseyeParams {
+/// Canvas size cap for interactive previews (keeps re-rendering responsive).
+pub const PREVIEW_MAX_CANVAS_DIM: u32 = 3000;
+/// Canvas size cap for exported PNGs.
+pub const EXPORT_MAX_CANVAS_DIM: u32 = 8000;
+
+/// Smallest scale a layer adjustment may apply (guards against a degenerate matrix).
+const MIN_LAYER_SCALE: f64 = 0.001;
+
+const RGBA_CHANNELS: usize = 4;
+const TRANSPARENT: Rgba<u8> = Rgba([0, 0, 0, 0]);
+
+const GRID_SPACING_M: f64 = 1.0;
+const GRID_COLOR: Rgba<u8> = Rgba([255, 255, 255, 90]);
+const ORIGIN_MARKER_COLOR: Rgba<u8> = Rgba([230, 60, 60, 255]);
+const ORIGIN_MARKER_HALF_LEN_PX: i64 = 10;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderParams {
     pub pixels_per_meter: f64,
     pub margin_m: f64,
     pub max_canvas_dim: u32,
 }
 
-impl Default for BirdseyeParams {
-    fn default() -> Self {
-        Self { pixels_per_meter: 25.0, margin_m: 4.0, max_canvas_dim: 4000 }
-    }
+/// One calibrated image placed on the shared world canvas.
+pub struct MapLayer<'a> {
+    pub src: &'a RgbaImage,
+    pub calibration: &'a Calibration,
+    pub adjustment: LayerAdjustment,
 }
 
-/// Projects the four corners of `(src_w, src_h)` through `h_img_to_world` to
-/// find the world-space bounding box the warped output should cover.
-pub fn compute_extent(src_w: u32, src_h: u32, h_img_to_world: &Matrix3<f64>) -> WorldExtent {
-    let corners = [
-        (0.0, 0.0),
-        (src_w as f64, 0.0),
-        (src_w as f64, src_h as f64),
-        (0.0, src_h as f64),
-    ];
-    let mut x_min = f64::INFINITY;
-    let mut x_max = f64::NEG_INFINITY;
-    let mut y_min = f64::INFINITY;
-    let mut y_max = f64::NEG_INFINITY;
-    for (u, v) in corners {
-        let p = h_img_to_world * Vector3::new(u, v, 1.0);
-        let (x, y) = (p.x / p.z, p.y / p.z);
-        x_min = x_min.min(x);
-        x_max = x_max.max(x);
-        y_min = y_min.min(y);
-        y_max = y_max.max(y);
-    }
-    WorldExtent { x_min, x_max, y_min, y_max }
-}
-
-/// Result of a warp: the output image, the world extent it covers, and the
-/// effective pixels-per-metre actually used (may be lower than requested if
-/// clamped to `max_canvas_dim`).
-pub struct BirdseyeOutput {
+pub struct RenderedMap {
     pub image: RgbaImage,
-    pub extent: WorldExtent,
-    pub effective_ppm: f64,
+    pub canvas: CanvasTransform,
 }
 
-/// Builds the world(metres)->canvas(pixels) similarity transform, composes it
-/// with `h_world_to_img` to get canvas->image directly, and warps the full
-/// source image via parallel inverse mapping + bilinear sampling.
-pub fn warp_to_birdseye(
-    src: &RgbaImage,
-    h_world_to_img: &Matrix3<f64>,
-    extent_unmargined: &WorldExtent,
-    params: &BirdseyeParams,
-) -> BirdseyeOutput {
-    let x_min = extent_unmargined.x_min - params.margin_m;
-    let x_max = extent_unmargined.x_max + params.margin_m;
-    let y_min = extent_unmargined.y_min - params.margin_m;
-    let y_max = extent_unmargined.y_max + params.margin_m;
+/// World-space bounding box of the whole image, found by projecting its four
+/// corners through `h_img_to_world`.
+pub fn compute_extent((width, height): (u32, u32), h_img_to_world: &Matrix3<f64>) -> WorldExtent {
+    let image_rect = WorldExtent { x_min: 0.0, x_max: width as f64, y_min: 0.0, y_max: height as f64 };
+    image_rect.transformed(h_img_to_world)
+}
 
-    let mut canvas_w = ((x_max - x_min) * params.pixels_per_meter).round() as i64;
-    let mut canvas_h = ((y_max - y_min) * params.pixels_per_meter).round() as i64;
-    let mut effective_ppm = params.pixels_per_meter;
+/// Similarity transform (layer-local world -> global world) for a layer's
+/// manual alignment: scale and rotate about the centre of `extent`, then offset.
+pub fn layer_adjustment_matrix(extent: &WorldExtent, adj: &LayerAdjustment) -> Matrix3<f64> {
+    let (xc, yc) = extent.center();
+    let (sin_t, cos_t) = adj.rotation_deg.to_radians().sin_cos();
+    let s = adj.scale.max(MIN_LAYER_SCALE);
 
-    if canvas_w > params.max_canvas_dim as i64
-        || canvas_h > params.max_canvas_dim as i64
-        || canvas_w <= 0
-        || canvas_h <= 0
-    {
-        let scale_fix = params.max_canvas_dim as f64 / (canvas_w.max(canvas_h).max(1) as f64);
-        canvas_w = (canvas_w as f64 * scale_fix).max(1.0) as i64;
-        canvas_h = (canvas_h as f64 * scale_fix).max(1.0) as i64;
-        effective_ppm *= scale_fix;
-    }
-    let canvas_w = canvas_w as u32;
-    let canvas_h = canvas_h as u32;
+    let tx = xc + adj.offset_x - s * (xc * cos_t - yc * sin_t);
+    let ty = yc + adj.offset_y - s * (xc * sin_t + yc * cos_t);
 
-    // world -> canvas: cx = (X - x_min)*ppm ; cy = (y_max - Y)*ppm  (flip Y so
-    // +Y in world, "up the straight", points toward the top of the canvas)
-    let s = Matrix3::new(
-        effective_ppm, 0.0, -x_min * effective_ppm,
-        0.0, -effective_ppm, y_max * effective_ppm,
-        0.0, 0.0, 1.0,
+    #[rustfmt::skip]
+    let m = Matrix3::new(
+        s * cos_t, -s * sin_t, tx,
+        s * sin_t,  s * cos_t, ty,
+        0.0,        0.0,       1.0,
     );
-    let s_inv = s.try_inverse().expect("similarity transform is always invertible");
+    m
+}
 
-    // canvas pixel -> image pixel, in one composed matrix.
-    let canvas_to_img = h_world_to_img * s_inv;
+/// Precomputed per-layer sampling state for the render loop.
+struct LayerSampler<'a> {
+    src: &'a RgbaImage,
+    canvas_to_img: Matrix3<f64>,
+    opacity: f64,
+}
 
-    let (src_w, src_h) = src.dimensions();
-    let mut out = RgbaImage::new(canvas_w, canvas_h);
+/// Renders all enabled layers onto one canvas covering their adjusted extents
+/// plus `params.margin_m`. Returns `None` when no layer is enabled.
+pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<RenderedMap> {
+    let active: Vec<_> = layers.iter().filter(|l| l.adjustment.enabled).collect();
 
-    out.enumerate_rows_mut().par_bridge().for_each(|(_y, row)| {
-        for (cx, cy, pixel) in row {
-            let p = canvas_to_img * Vector3::new(cx as f64 + 0.5, cy as f64 + 0.5, 1.0);
-            let (u, v) = (p.x / p.z, p.y / p.z);
-            *pixel = bilinear_sample(src, src_w, src_h, u, v);
+    let adjustments: Vec<Matrix3<f64>> =
+        active.iter().map(|l| layer_adjustment_matrix(&l.calibration.image_extent, &l.adjustment)).collect();
+
+    let content_extent = active
+        .iter()
+        .zip(&adjustments)
+        .map(|(l, m)| l.calibration.image_extent.transformed(m))
+        .reduce(|a, b| a.union(&b))?;
+
+    let canvas =
+        CanvasTransform::fit(content_extent.expanded(params.margin_m), params.pixels_per_meter, params.max_canvas_dim);
+    let canvas_to_world = canvas.canvas_to_world_matrix();
+
+    let samplers: Vec<LayerSampler> = active
+        .iter()
+        .zip(&adjustments)
+        .filter(|(l, _)| l.adjustment.opacity > 0.0)
+        .map(|(l, adjustment)| {
+            let world_to_local = adjustment.try_inverse().unwrap_or_else(Matrix3::identity);
+            LayerSampler {
+                src: l.src,
+                canvas_to_img: l.calibration.h_world_to_img * world_to_local * canvas_to_world,
+                opacity: f64::from(l.adjustment.opacity.clamp(0.0, 1.0)),
+            }
+        })
+        .collect();
+
+    let mut image = RgbaImage::new(canvas.width, canvas.height);
+    let row_len = canvas.width as usize * RGBA_CHANNELS;
+    image.par_chunks_mut(row_len).enumerate().for_each(|(cy, row)| {
+        let (pixels, _) = row.as_chunks_mut::<RGBA_CHANNELS>();
+        for (cx, pixel) in pixels.iter_mut().enumerate() {
+            let canvas_px = (cx as f64 + 0.5, cy as f64 + 0.5);
+            *pixel = composite_pixel(&samplers, canvas_px).0;
         }
     });
 
-    BirdseyeOutput {
-        image: out,
-        extent: WorldExtent { x_min, x_max, y_min, y_max },
-        effective_ppm,
-    }
+    Some(RenderedMap { image, canvas })
 }
 
+/// Blends every layer's sample at one canvas pixel, back to front.
+fn composite_pixel(samplers: &[LayerSampler<'_>], canvas_px: (f64, f64)) -> Rgba<u8> {
+    let mut dst = [0.0f64; 3];
+    let mut dst_a = 0.0f64;
+
+    for sampler in samplers {
+        let (u, v) = transform_point(&sampler.canvas_to_img, canvas_px);
+        let Some(color) = bilinear_sample(sampler.src, u, v) else { continue };
+        let src_a = f64::from(color.0[3]) / 255.0 * sampler.opacity;
+        if src_a <= 0.0 {
+            continue;
+        }
+
+        let out_a = src_a + dst_a * (1.0 - src_a);
+        for (c, d) in dst.iter_mut().enumerate() {
+            *d = (f64::from(color.0[c]) * src_a + *d * dst_a * (1.0 - src_a)) / out_a;
+        }
+        dst_a = out_a;
+    }
+
+    if dst_a <= 0.0 {
+        return TRANSPARENT;
+    }
+    let to_u8 = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+    Rgba([to_u8(dst[0]), to_u8(dst[1]), to_u8(dst[2]), to_u8(dst_a * 255.0)])
+}
+
+/// Bilinear sample at sub-pixel `(u, v)`, or `None` outside the image.
 #[inline]
-fn bilinear_sample(src: &RgbaImage, w: u32, h: u32, u: f64, v: f64) -> Rgba<u8> {
+fn bilinear_sample(src: &RgbaImage, u: f64, v: f64) -> Option<Rgba<u8>> {
+    let (w, h) = src.dimensions();
     if u < 0.0 || v < 0.0 || u >= w as f64 - 1.0 || v >= h as f64 - 1.0 {
-        return Rgba([0, 0, 0, 0]); // transparent outside source bounds
+        return None;
     }
     let x0 = u.floor() as u32;
     let y0 = v.floor() as u32;
@@ -136,331 +170,140 @@ fn bilinear_sample(src: &RgbaImage, w: u32, h: u32, u: f64, v: f64) -> Rgba<u8> 
     let p01 = src.get_pixel(x0, y0 + 1).0;
     let p11 = src.get_pixel(x0 + 1, y0 + 1).0;
 
-    let mut out = [0u8; 4];
-    for c in 0..4 {
-        let top = p00[c] as f64 * (1.0 - fx) + p10[c] as f64 * fx;
-        let bot = p01[c] as f64 * (1.0 - fx) + p11[c] as f64 * fx;
+    let mut out = [0u8; RGBA_CHANNELS];
+    for c in 0..RGBA_CHANNELS {
+        let top = f64::from(p00[c]) * (1.0 - fx) + f64::from(p10[c]) * fx;
+        let bot = f64::from(p01[c]) * (1.0 - fx) + f64::from(p11[c]) * fx;
         out[c] = (top * (1.0 - fy) + bot * fy).round() as u8;
     }
-    Rgba(out)
+    Some(Rgba(out))
 }
 
-/// Bakes a 1m grid + an origin cross-marker directly into a warped canvas.
-/// Only meant for export, not the interactive preview: recomputing +
-/// blending this on every point edit would be wasted work when the live
-/// preview panel already draws its own overlay for free via the painter.
-///
-/// Because canvas space is a plain axis-aligned scale+flip of world space
-/// (the warp already removed all perspective), grid lines land on exact
-/// canvas rows/columns -- no line-rasterization library needed, just pixel
-/// blending along full rows/columns.
-pub fn draw_grid_overlay(image: &mut RgbaImage, extent: &WorldExtent, effective_ppm: f64) {
+/// Bakes a 1 m grid and an origin cross into an exported canvas. Because the
+/// canvas is an axis-aligned scale of world space, grid lines fall on whole
+/// pixel rows/columns.
+pub fn draw_grid_overlay(image: &mut RgbaImage, canvas: &CanvasTransform) {
     let (w, h) = image.dimensions();
-    let grid_color = Rgba([255, 255, 255, 90]);
-    let axis_color = Rgba([230, 60, 60, 255]);
+    let column_of = |x: f64| canvas.world_to_canvas((x, 0.0)).0.round() as i64;
+    let row_of = |y: f64| canvas.world_to_canvas((0.0, y)).1.round() as i64;
+    let extent = &canvas.extent;
 
-    let world_x_to_col = |x: f64| -> i64 { ((x - extent.x_min) * effective_ppm).round() as i64 };
-    let world_y_to_row = |y: f64| -> i64 { ((extent.y_max - y) * effective_ppm).round() as i64 };
-
-    let mut gx = extent.x_min.ceil() as i64;
-    while (gx as f64) < extent.x_max {
-        let col = world_x_to_col(gx as f64);
-        if col >= 0 && (col as u32) < w {
-            for row in 0..h {
-                blend_pixel(image, col as u32, row, grid_color);
+    for x in grid_lines(extent.x_min, extent.x_max) {
+        if let Ok(col) = u32::try_from(column_of(x)) {
+            if col < w {
+                (0..h).for_each(|row| blend_pixel(image, col, row, GRID_COLOR));
             }
         }
-        gx += 1;
     }
-
-    let mut gy = extent.y_min.ceil() as i64;
-    while (gy as f64) < extent.y_max {
-        let row = world_y_to_row(gy as f64);
-        if row >= 0 && (row as u32) < h {
-            for col in 0..w {
-                blend_pixel(image, col, row as u32, grid_color);
+    for y in grid_lines(extent.y_min, extent.y_max) {
+        if let Ok(row) = u32::try_from(row_of(y)) {
+            if row < h {
+                (0..w).for_each(|col| blend_pixel(image, col, row, GRID_COLOR));
             }
         }
-        gy += 1;
     }
 
-    // Origin cross-marker (world (0,0)), a few pixels wide either side.
-    let ox = world_x_to_col(0.0);
-    let oy = world_y_to_row(0.0);
-    for d in -10i64..=10 {
-        let x = ox + d;
-        if x >= 0 && (x as u32) < w && oy >= 0 && (oy as u32) < h {
-            blend_pixel(image, x as u32, oy as u32, axis_color);
-        }
-        let y = oy + d;
-        if ox >= 0 && (ox as u32) < w && y >= 0 && (y as u32) < h {
-            blend_pixel(image, ox as u32, y as u32, axis_color);
+    let (ox, oy) = (column_of(0.0), row_of(0.0));
+    for d in -ORIGIN_MARKER_HALF_LEN_PX..=ORIGIN_MARKER_HALF_LEN_PX {
+        blend_pixel_checked(image, ox + d, oy, ORIGIN_MARKER_COLOR);
+        blend_pixel_checked(image, ox, oy + d, ORIGIN_MARKER_COLOR);
+    }
+}
+
+/// World coordinates of grid lines strictly inside `[min, max)`.
+fn grid_lines(min: f64, max: f64) -> impl Iterator<Item = f64> {
+    let first = (min / GRID_SPACING_M).ceil() as i64;
+    let last = (max / GRID_SPACING_M).ceil() as i64;
+    (first..last).map(|i| i as f64 * GRID_SPACING_M)
+}
+
+fn blend_pixel_checked(image: &mut RgbaImage, x: i64, y: i64, color: Rgba<u8>) {
+    if let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) {
+        if x < image.width() && y < image.height() {
+            blend_pixel(image, x, y, color);
         }
     }
 }
 
-#[inline]
+/// Alpha-blends `color` over the pixel and makes the result opaque.
 fn blend_pixel(image: &mut RgbaImage, x: u32, y: u32, color: Rgba<u8>) {
-    let bg = *image.get_pixel(x, y);
-    let a = color.0[3] as f64 / 255.0;
-    let mut out = [0u8; 4];
-    for c in 0..3 {
-        out[c] = (color.0[c] as f64 * a + bg.0[c] as f64 * (1.0 - a)).round() as u8;
-    }
-    out[3] = 255;
-    image.put_pixel(x, y, Rgba(out));
-}
-
-use crate::project::LayerAdjustment;
-
-pub struct MergeLayerInput<'a> {
-    pub src: &'a RgbaImage,
-    pub h_world_to_img: &'a Matrix3<f64>,
-    pub extent_unmargined: &'a WorldExtent,
-    pub adjustment: &'a LayerAdjustment,
-}
-
-/// Computes the affine transform matrix M that applies scale, rotation around the layer centroid,
-/// and translation offsets in world space:
-///   P_global = M * P_local_world
-pub fn compute_layer_adjustment_matrix(
-    extent: &WorldExtent,
-    adj: &LayerAdjustment,
-) -> Matrix3<f64> {
-    let xc = (extent.x_min + extent.x_max) * 0.5;
-    let yc = (extent.y_min + extent.y_max) * 0.5;
-    let theta = adj.rotation_deg.to_radians();
-    let cos_t = theta.cos();
-    let sin_t = theta.sin();
-    let s = adj.scale.max(0.001);
-
-    let tx = xc + adj.offset_x - s * (xc * cos_t - yc * sin_t);
-    let ty = yc + adj.offset_y - s * (xc * sin_t + yc * cos_t);
-
-    Matrix3::new(
-        s * cos_t, -s * sin_t, tx,
-        s * sin_t,  s * cos_t, ty,
-        0.0,        0.0,       1.0,
-    )
-}
-
-/// Computes the world bounding box of a layer after applying its adjustment transform.
-pub fn compute_adjusted_extent(
-    extent: &WorldExtent,
-    adj: &LayerAdjustment,
-) -> WorldExtent {
-    let m = compute_layer_adjustment_matrix(extent, adj);
-    let corners = [
-        Vector3::new(extent.x_min, extent.y_min, 1.0),
-        Vector3::new(extent.x_max, extent.y_min, 1.0),
-        Vector3::new(extent.x_max, extent.y_max, 1.0),
-        Vector3::new(extent.x_min, extent.y_max, 1.0),
-    ];
-    let mut x_min = f64::INFINITY;
-    let mut x_max = f64::NEG_INFINITY;
-    let mut y_min = f64::INFINITY;
-    let mut y_max = f64::NEG_INFINITY;
-    for c in corners {
-        let p = m * c;
-        let x = p.x / p.z;
-        let y = p.y / p.z;
-        x_min = x_min.min(x);
-        x_max = x_max.max(x);
-        y_min = y_min.min(y);
-        y_max = y_max.max(y);
-    }
-    WorldExtent { x_min, x_max, y_min, y_max }
-}
-
-/// Composites multiple calibrated, rectified layers onto a unified metric world canvas.
-pub fn composite_merged_map(
-    layers: &[MergeLayerInput<'_>],
-    params: &BirdseyeParams,
-) -> Option<BirdseyeOutput> {
-    let active_layers: Vec<_> = layers.iter().filter(|l| l.adjustment.enabled).collect();
-    if active_layers.is_empty() {
-        return None;
-    }
-
-    let mut global_x_min = f64::INFINITY;
-    let mut global_x_max = f64::NEG_INFINITY;
-    let mut global_y_min = f64::INFINITY;
-    let mut global_y_max = f64::NEG_INFINITY;
-
-    let mut layer_m_invs = Vec::with_capacity(active_layers.len());
-
-    for layer in &active_layers {
-        let adj_extent = compute_adjusted_extent(layer.extent_unmargined, layer.adjustment);
-        global_x_min = global_x_min.min(adj_extent.x_min);
-        global_x_max = global_x_max.max(adj_extent.x_max);
-        global_y_min = global_y_min.min(adj_extent.y_min);
-        global_y_max = global_y_max.max(adj_extent.y_max);
-
-        let m = compute_layer_adjustment_matrix(layer.extent_unmargined, layer.adjustment);
-        let m_inv = m.try_inverse().unwrap_or_else(Matrix3::identity);
-        layer_m_invs.push(m_inv);
-    }
-
-    let x_min = global_x_min - params.margin_m;
-    let x_max = global_x_max + params.margin_m;
-    let y_min = global_y_min - params.margin_m;
-    let y_max = global_y_max + params.margin_m;
-
-    let mut canvas_w = ((x_max - x_min) * params.pixels_per_meter).round() as i64;
-    let mut canvas_h = ((y_max - y_min) * params.pixels_per_meter).round() as i64;
-    let mut effective_ppm = params.pixels_per_meter;
-
-    if canvas_w > params.max_canvas_dim as i64
-        || canvas_h > params.max_canvas_dim as i64
-        || canvas_w <= 0
-        || canvas_h <= 0
-    {
-        let scale_fix = params.max_canvas_dim as f64 / (canvas_w.max(canvas_h).max(1) as f64);
-        canvas_w = (canvas_w as f64 * scale_fix).max(1.0) as i64;
-        canvas_h = (canvas_h as f64 * scale_fix).max(1.0) as i64;
-        effective_ppm *= scale_fix;
-    }
-    let canvas_w = canvas_w as u32;
-    let canvas_h = canvas_h as u32;
-
-    // S: global world -> canvas
-    let s = Matrix3::new(
-        effective_ppm, 0.0, -x_min * effective_ppm,
-        0.0, -effective_ppm, y_max * effective_ppm,
-        0.0, 0.0, 1.0,
-    );
-    let s_inv = s.try_inverse().expect("similarity transform is always invertible");
-
-    struct LayerSampler<'a> {
-        src: &'a RgbaImage,
-        src_w: u32,
-        src_h: u32,
-        canvas_to_img: Matrix3<f64>,
-        opacity: f64,
-    }
-
-    let samplers: Vec<LayerSampler> = active_layers
-        .iter()
-        .zip(layer_m_invs.iter())
-        .map(|(layer, m_inv)| {
-            let canvas_to_img = layer.h_world_to_img * m_inv * s_inv;
-            let (src_w, src_h) = layer.src.dimensions();
-            let opacity = (layer.adjustment.opacity.clamp(0.0, 1.0)) as f64;
-            LayerSampler {
-                src: layer.src,
-                src_w,
-                src_h,
-                canvas_to_img,
-                opacity,
-            }
-        })
-        .collect();
-
-    let mut out = RgbaImage::new(canvas_w, canvas_h);
-
-    out.enumerate_rows_mut().par_bridge().for_each(|(_y, row)| {
-        for (cx, cy, pixel) in row {
-            let pos_vec = Vector3::new(cx as f64 + 0.5, cy as f64 + 0.5, 1.0);
-
-            let mut dst_r = 0.0;
-            let mut dst_g = 0.0;
-            let mut dst_b = 0.0;
-            let mut dst_a = 0.0;
-
-            for sampler in &samplers {
-                if sampler.opacity <= 0.0 {
-                    continue;
-                }
-                let p = sampler.canvas_to_img * pos_vec;
-                let (u, v) = (p.x / p.z, p.y / p.z);
-                let color = bilinear_sample(sampler.src, sampler.src_w, sampler.src_h, u, v);
-                let src_a = (color.0[3] as f64 / 255.0) * sampler.opacity;
-                if src_a <= 0.0 {
-                    continue;
-                }
-
-                let src_r = color.0[0] as f64;
-                let src_g = color.0[1] as f64;
-                let src_b = color.0[2] as f64;
-
-                let out_a = src_a + dst_a * (1.0 - src_a);
-                if out_a > 0.0 {
-                    dst_r = (src_r * src_a + dst_r * dst_a * (1.0 - src_a)) / out_a;
-                    dst_g = (src_g * src_a + dst_g * dst_a * (1.0 - src_a)) / out_a;
-                    dst_b = (src_b * src_a + dst_b * dst_a * (1.0 - src_a)) / out_a;
-                }
-                dst_a = out_a;
-            }
-
-            if dst_a > 0.0 {
-                *pixel = Rgba([
-                    dst_r.round().clamp(0.0, 255.0) as u8,
-                    dst_g.round().clamp(0.0, 255.0) as u8,
-                    dst_b.round().clamp(0.0, 255.0) as u8,
-                    (dst_a * 255.0).round().clamp(0.0, 255.0) as u8,
-                ]);
-            } else {
-                *pixel = Rgba([0, 0, 0, 0]);
-            }
-        }
-    });
-
-    Some(BirdseyeOutput {
-        image: out,
-        extent: WorldExtent { x_min, x_max, y_min, y_max },
-        effective_ppm,
-    })
+    let bg = image.get_pixel(x, y).0;
+    let a = f64::from(color.0[3]) / 255.0;
+    let mix = |c: usize| (f64::from(color.0[c]) * a + f64::from(bg[c]) * (1.0 - a)).round() as u8;
+    image.put_pixel(x, y, Rgba([mix(0), mix(1), mix(2), 255]));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibration::calibrate;
+    use crate::project::PointRecord;
+
+    const EPS: f64 = 1e-6;
+
+    fn extent() -> WorldExtent {
+        WorldExtent { x_min: 0.0, x_max: 10.0, y_min: 0.0, y_max: 20.0 }
+    }
 
     #[test]
     fn layer_adjustment_identity() {
-        let extent = WorldExtent {
-            x_min: 0.0,
-            x_max: 10.0,
-            y_min: 0.0,
-            y_max: 20.0,
-        };
-        let adj = LayerAdjustment::default();
-        let m = compute_layer_adjustment_matrix(&extent, &adj);
-        let adj_ext = compute_adjusted_extent(&extent, &adj);
-
-        assert!((m[(0, 0)] - 1.0).abs() < 1e-6);
-        assert!((m[(1, 1)] - 1.0).abs() < 1e-6);
-        assert!((m[(0, 2)] - 0.0).abs() < 1e-6);
-        assert!((m[(1, 2)] - 0.0).abs() < 1e-6);
-
-        assert!((adj_ext.x_min - extent.x_min).abs() < 1e-6);
-        assert!((adj_ext.x_max - extent.x_max).abs() < 1e-6);
-        assert!((adj_ext.y_min - extent.y_min).abs() < 1e-6);
-        assert!((adj_ext.y_max - extent.y_max).abs() < 1e-6);
+        let m = layer_adjustment_matrix(&extent(), &LayerAdjustment::default());
+        assert!((m - Matrix3::identity()).norm() < EPS);
+        assert_eq!(extent().transformed(&m), extent());
     }
 
     #[test]
     fn layer_adjustment_translation() {
-        let extent = WorldExtent {
-            x_min: 0.0,
-            x_max: 10.0,
-            y_min: 0.0,
-            y_max: 20.0,
-        };
-        let adj = LayerAdjustment {
-            enabled: true,
-            offset_x: 5.0,
-            offset_y: -3.0,
-            rotation_deg: 0.0,
-            scale: 1.0,
-            opacity: 1.0,
-        };
-        let adj_ext = compute_adjusted_extent(&extent, &adj);
+        let adj = LayerAdjustment { offset_x: 5.0, offset_y: -3.0, ..LayerAdjustment::default() };
+        let moved = extent().transformed(&layer_adjustment_matrix(&extent(), &adj));
+        let expected = WorldExtent { x_min: 5.0, x_max: 15.0, y_min: -3.0, y_max: 17.0 };
+        for (a, b) in moved.corners().iter().zip(expected.corners()) {
+            assert!((a.0 - b.0).abs() < EPS && (a.1 - b.1).abs() < EPS);
+        }
+    }
 
-        assert!((adj_ext.x_min - 5.0).abs() < 1e-6);
-        assert!((adj_ext.x_max - 15.0).abs() < 1e-6);
-        assert!((adj_ext.y_min - (-3.0)).abs() < 1e-6);
-        assert!((adj_ext.y_max - 17.0).abs() < 1e-6);
+    #[test]
+    fn layer_adjustment_rotates_about_extent_center() {
+        let adj = LayerAdjustment { rotation_deg: 90.0, ..LayerAdjustment::default() };
+        let m = layer_adjustment_matrix(&extent(), &adj);
+        let center = extent().center();
+        let rotated_center = transform_point(&m, center);
+        assert!((rotated_center.0 - center.0).abs() < EPS && (rotated_center.1 - center.1).abs() < EPS);
+    }
+
+    /// A top-down photo where 1 image pixel == 1 world metre maps every
+    /// rendered pixel back onto the matching source pixel.
+    #[test]
+    fn render_map_reproduces_an_orthographic_image() {
+        let src = RgbaImage::from_fn(20, 10, |x, y| Rgba([(x * 10) as u8, (y * 20) as u8, 7, 255]));
+        let point =
+            |u: f64, v: f64| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: -v };
+        let points = [point(0.0, 0.0), point(19.0, 0.0), point(19.0, 9.0), point(0.0, 9.0)];
+        let calibration = calibrate(&points, src.dimensions()).unwrap();
+        let layer = MapLayer { src: &src, calibration: &calibration, adjustment: LayerAdjustment::default() };
+        let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };
+
+        let map = render_map(&[layer], &params).unwrap();
+        assert_eq!((map.canvas.width, map.canvas.height), (20, 10));
+        // Canvas pixel centres sit half a pixel into the source, so compare a
+        // blend of the four neighbours away from the border.
+        let px = map.image.get_pixel(5, 5).0;
+        assert_eq!(px[3], 255);
+        assert!((i32::from(px[0]) - 55).abs() <= 1, "red {}", px[0]);
+        assert!((i32::from(px[1]) - 110).abs() <= 1, "green {}", px[1]);
+    }
+
+    #[test]
+    fn render_map_skips_disabled_layers() {
+        let src = RgbaImage::new(4, 4);
+        let points: Vec<_> = [(0.0, 0.0), (3.0, 0.0), (3.0, 3.0), (0.0, 3.0)]
+            .iter()
+            .map(|&(u, v)| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: v })
+            .collect();
+        let calibration = calibrate(&points, src.dimensions()).unwrap();
+        let adjustment = LayerAdjustment { enabled: false, ..LayerAdjustment::default() };
+        let layer = MapLayer { src: &src, calibration: &calibration, adjustment };
+        let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };
+        assert!(render_map(&[layer], &params).is_none());
     }
 }
-

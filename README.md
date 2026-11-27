@@ -17,7 +17,7 @@ Built in Rust with [egui](https://github.com/emilk/egui).
 
 ## Build
 
-Requires a Rust toolchain ([rustup](https://rustup.rs/), stable channel).
+Requires a Rust toolchain ([rustup](https://rustup.rs/), stable channel, Rust 1.95 or newer).
 
 On Linux you also need X11/GL dev headers:
 
@@ -53,24 +53,28 @@ cargo build --release
 
 ### Controls
 
-- **Scroll** to zoom, **drag** to pan (both panes)
+- **Scroll** (or pinch / Ctrl+scroll) to zoom toward the cursor, **drag** to pan
 - **Click** empty space to add a point
 - **Drag** an existing marker to reposition it
+- **Right-click** a marker to delete it
 - **Fit** button resets the view
 
 ## Project files
 
-Projects are saved as JSON containing the image path, point coordinates, and export settings. They can be reloaded later or used with the headless `export` subcommand.
+Projects are saved as JSON containing every image tab (image path, point coordinates, merge alignment) and the render settings. Images inside the project's folder are stored with relative paths, so the folder can be moved or shared. Projects can be reloaded later or used with the headless `export` subcommand.
 
 ## Architecture
 
 | File | Purpose |
 |------|---------|
-| `main.rs` | Entry point, CLI `export` subcommand |
-| `app.rs` | GUI (eframe/egui) |
+| `main.rs` | Entry point |
+| `cli.rs` | Argument parsing, headless `export` subcommand |
+| `geometry.rs` | Point transforms, world extents, world ↔ canvas mapping |
 | `homography.rs` | Normalized DLT solver (eigendecomposition of AᵀA) |
-| `warp.rs` | Inverse-mapped bilinear warp, parallelized with rayon |
+| `calibration.rs` | Reference points → homography + ground extent (shared by GUI and CLI) |
+| `warp.rs` | Inverse-mapped bilinear rendering and layer compositing, parallelized with rayon |
 | `project.rs` | JSON project save/load (serde) |
+| `app/` | GUI (eframe/egui): tabs, views, toolbar, dialogs |
 
 ## Testing
 
@@ -78,7 +82,7 @@ Projects are saved as JSON containing the image path, point coordinates, and exp
 cargo test
 ```
 
-Unit tests verify the homography solver against synthetic ground-truth data (4-point minimal case and 8-point overdetermined case) and the multi-layer transformation matrices and extents.
+Unit tests cover the homography solver (synthetic ground truth), canvas transforms, layer adjustments, map rendering, project migration and path handling, CLI parsing, and tab logic. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`.
 
 ## License
 

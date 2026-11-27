@@ -1,0 +1,321 @@
+//! State of one photo tab: the image, its reference points, the solved
+//! calibration and the live birdseye preview.
+
+use std::path::{Path, PathBuf};
+
+use egui::TextureHandle;
+use image::RgbaImage;
+
+use super::assets;
+use super::map_preview::MapPreview;
+use super::status::Status;
+use super::viewport::ImageViewport;
+use super::RenderSettings;
+use crate::calibration::{self, Calibration};
+use crate::project::{self, ImageTabRecord, LayerAdjustment, PointRecord};
+use crate::warp::{self, MapLayer, RenderedMap};
+
+const POINT_LABEL_PREFIX: &str = "P";
+const TITLE_MAX_CHARS: usize = 18;
+const TITLE_ELLIPSIS: &str = "…";
+
+pub struct LoadedImage {
+    pub path: PathBuf,
+    pub pixels: RgbaImage,
+    pub texture: TextureHandle,
+}
+
+/// A clicked pixel waiting for the user to type its world coordinates.
+pub struct PendingPoint {
+    pub pixel: (f64, f64),
+    pub x_text: String,
+    pub y_text: String,
+    pub request_focus: bool,
+}
+
+impl PendingPoint {
+    pub fn new(pixel: (f64, f64)) -> Self {
+        Self { pixel, x_text: String::new(), y_text: String::new(), request_focus: true }
+    }
+
+    /// Both coordinates, if both fields hold valid numbers.
+    pub fn world(&self) -> Option<(f64, f64)> {
+        Some((parse_coordinate(&self.x_text)?, parse_coordinate(&self.y_text)?))
+    }
+}
+
+pub struct ImageTab {
+    /// Unique for the session; keeps texture names distinct.
+    pub id: usize,
+    pub name: String,
+    pub image: Option<LoadedImage>,
+    pub points: Vec<PointRecord>,
+    pub pending: Option<PendingPoint>,
+    /// Index of the marker being dragged.
+    pub dragging: Option<usize>,
+    pub photo_view: ImageViewport,
+    pub preview_view: ImageViewport,
+    pub calibration: Option<Calibration>,
+    pub preview: Option<MapPreview>,
+    pub adjustment: LayerAdjustment,
+    /// Points or settings changed; recalibrate at the end of the frame.
+    pub dirty: bool,
+}
+
+impl ImageTab {
+    pub fn new(id: usize) -> Self {
+        Self {
+            id,
+            name: format!("Image {id}"),
+            image: None,
+            points: Vec::new(),
+            pending: None,
+            dragging: None,
+            photo_view: ImageViewport::default(),
+            preview_view: ImageViewport::default(),
+            calibration: None,
+            preview: None,
+            adjustment: LayerAdjustment::default(),
+            dirty: false,
+        }
+    }
+
+    /// Restores a saved tab. The image failing to load is not fatal: the tab
+    /// keeps its points so the user can see what was lost, and the error is
+    /// returned for reporting.
+    pub fn from_record(
+        ctx: &egui::Context,
+        id: usize,
+        record: ImageTabRecord,
+        project_file: &Path,
+    ) -> (Self, Option<anyhow::Error>) {
+        let mut tab = Self::new(id);
+        tab.name = record.name;
+        tab.points = record.points;
+        tab.adjustment = record.adjustment;
+        tab.dirty = true;
+
+        let load_error = record.image_path.and_then(|stored| {
+            let path = project::resolve_image_path(project_file, &stored);
+            tab.attach_image(ctx, &path).err()
+        });
+        (tab, load_error)
+    }
+
+    pub fn to_record(&self, project_file: &Path) -> ImageTabRecord {
+        ImageTabRecord {
+            name: self.name.clone(),
+            image_path: self.image.as_ref().map(|img| project::portable_image_path(project_file, &img.path)),
+            points: self.points.clone(),
+            adjustment: self.adjustment.clone(),
+        }
+    }
+
+    /// Puts a new photo in this tab. Reference points belong to the previous
+    /// photo's pixels, so they, the derived calibration and the views are reset.
+    pub fn open_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<()> {
+        self.attach_image(ctx, path)?;
+        self.name = file_name_or(path, &self.name);
+        self.points.clear();
+        self.pending = None;
+        self.dragging = None;
+        self.calibration = None;
+        self.preview = None;
+        self.photo_view.reset();
+        self.preview_view.reset();
+        Ok(())
+    }
+
+    /// Loads pixels and texture only; leaves points and settings untouched.
+    fn attach_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<()> {
+        let pixels = image::open(path)?.into_rgba8();
+        let texture = assets::upload_rgba(ctx, format!("src_image_{}", self.id), &pixels);
+        self.image = Some(LoadedImage { path: path.to_path_buf(), pixels, texture });
+        Ok(())
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.calibration.is_some()
+    }
+
+    pub fn image_dir(&self) -> Option<&Path> {
+        self.image.as_ref().and_then(|img| img.path.parent())
+    }
+
+    /// Tab-bar label: 1-based position plus the name, shortened on a
+    /// character boundary.
+    pub fn title(&self, index: usize) -> String {
+        format!("{}. {}", index + 1, truncate_chars(&self.name, TITLE_MAX_CHARS))
+    }
+
+    pub fn reprojection_error(&self, point_index: usize) -> Option<f64> {
+        self.calibration.as_ref()?.fit.reproj_errors.get(point_index).copied()
+    }
+
+    pub fn add_point(&mut self, pixel: (f64, f64), world: (f64, f64)) {
+        self.points.push(PointRecord {
+            label: format!("{POINT_LABEL_PREFIX}{}", next_point_number(&self.points)),
+            pixel_u: pixel.0,
+            pixel_v: pixel.1,
+            world_x: world.0,
+            world_y: world.1,
+        });
+        self.dirty = true;
+    }
+
+    pub fn remove_point(&mut self, index: usize) {
+        self.points.remove(index);
+        self.dragging = None;
+        self.dirty = true;
+    }
+
+    pub fn clear_points(&mut self) {
+        self.points.clear();
+        self.dragging = None;
+        self.dirty = true;
+    }
+
+    /// This tab as a merge layer, if it is calibrated.
+    pub fn map_layer(&self) -> Option<MapLayer<'_>> {
+        Some(MapLayer {
+            src: &self.image.as_ref()?.pixels,
+            calibration: self.calibration.as_ref()?,
+            adjustment: self.adjustment.clone(),
+        })
+    }
+
+    /// Renders this tab alone, ignoring its merge adjustment.
+    pub fn render(&self, settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
+        let layer = MapLayer { adjustment: LayerAdjustment::default(), ..self.map_layer()? };
+        warp::render_map(&[layer], &settings.params(max_canvas_dim))
+    }
+
+    /// Recalibrates from the current points and refreshes the preview.
+    pub fn recompute(&mut self, ctx: &egui::Context, settings: &RenderSettings) -> Status {
+        self.dirty = false;
+        self.preview = None;
+        self.calibration = None;
+
+        let Some(image) = &self.image else {
+            return Status::info("Load an image to begin.");
+        };
+        match calibration::calibrate(&self.points, image.pixels.dimensions()) {
+            Ok(calibration) => self.calibration = Some(calibration),
+            Err(e) => return Status::error(e.to_string()),
+        }
+
+        let Some(map) = self.render(settings, warp::PREVIEW_MAX_CANVAS_DIM) else {
+            return Status::error("Failed to render preview.");
+        };
+        let preview = MapPreview::upload(ctx, format!("birdseye_{}", self.id), &map);
+        let fit = &self.calibration.as_ref().expect("calibrated above").fit;
+        let status = Status::metric(format!(
+            "RMS error: {:.1} cm (max {:.1} cm) | {}",
+            fit.rms_error * 100.0,
+            fit.max_error * 100.0,
+            preview.describe(),
+        ));
+        self.preview = Some(preview);
+        status
+    }
+}
+
+/// Parses a typed coordinate, accepting a decimal comma.
+pub fn parse_coordinate(text: &str) -> Option<f64> {
+    text.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// One past the highest `P<n>` label, so a new label never repeats an
+/// existing one even after deletions or reloads.
+fn next_point_number(points: &[PointRecord]) -> usize {
+    points
+        .iter()
+        .filter_map(|p| p.label.strip_prefix(POINT_LABEL_PREFIX)?.parse::<usize>().ok())
+        .max()
+        .map_or(1, |n| n + 1)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(TITLE_ELLIPSIS.chars().count());
+    text.chars().take(keep).chain(TITLE_ELLIPSIS.chars()).collect()
+}
+
+fn file_name_or(path: &Path, fallback: &str) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| fallback.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(label: &str) -> PointRecord {
+        PointRecord { label: label.into(), pixel_u: 0.0, pixel_v: 0.0, world_x: 0.0, world_y: 0.0 }
+    }
+
+    #[test]
+    fn truncation_respects_multibyte_characters() {
+        let name = "Žluťoučký_kůň_úpěl_ďábelské_ódy.jpg";
+        let title = truncate_chars(name, TITLE_MAX_CHARS);
+        assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
+        assert!(title.ends_with(TITLE_ELLIPSIS));
+        assert_eq!(truncate_chars("short.jpg", TITLE_MAX_CHARS), "short.jpg");
+    }
+
+    #[test]
+    fn next_label_skips_past_highest_existing() {
+        assert_eq!(next_point_number(&[]), 1);
+        assert_eq!(next_point_number(&[point("P1"), point("P3")]), 4);
+        assert_eq!(next_point_number(&[point("corner"), point("P2")]), 3);
+    }
+
+    #[test]
+    fn coordinates_accept_decimal_comma_and_reject_garbage() {
+        assert_eq!(parse_coordinate(" -3,25 "), Some(-3.25));
+        assert_eq!(parse_coordinate("12.5"), Some(12.5));
+        assert_eq!(parse_coordinate(""), None);
+        assert_eq!(parse_coordinate("abc"), None);
+        assert_eq!(parse_coordinate("inf"), None);
+    }
+
+    #[test]
+    fn restoring_a_tab_keeps_its_points_even_if_the_image_is_missing() {
+        let ctx = egui::Context::default();
+        let record = ImageTabRecord {
+            name: "a.jpg".into(),
+            image_path: Some(PathBuf::from("does/not/exist.jpg")),
+            points: vec![point("P1"), point("P2")],
+            adjustment: LayerAdjustment::default(),
+        };
+        let (tab, error) = ImageTab::from_record(&ctx, 1, record, Path::new("project.json"));
+        assert!(error.is_some());
+        assert_eq!(tab.points.len(), 2);
+    }
+
+    #[test]
+    fn restoring_a_tab_with_an_image_keeps_its_points() {
+        let dir = std::env::temp_dir().join(format!("homokuzel_tab_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image_path = dir.join("photo.png");
+        RgbaImage::new(8, 8).save(&image_path).unwrap();
+
+        let ctx = egui::Context::default();
+        let record = ImageTabRecord {
+            name: "photo.png".into(),
+            image_path: Some(PathBuf::from("photo.png")),
+            points: vec![point("P1"), point("P2"), point("P3")],
+            adjustment: LayerAdjustment::default(),
+        };
+        let (tab, error) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        assert!(error.is_none(), "{error:?}");
+        assert!(tab.has_image());
+        assert_eq!(tab.points.len(), 3);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
