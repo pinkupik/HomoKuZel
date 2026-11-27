@@ -11,6 +11,7 @@ use crate::warp::{self, MapLayer, RenderParams};
 
 const DEFAULT_EXPORT_FILE: &str = "homokuzel_output.png";
 const GRID_FLAG: &str = "--grid";
+const HELP_FLAGS: &[&str] = &["-h", "--help"];
 
 pub const USAGE: &str = "\
 HomoKuŽel - interactive drone-photo -> metric birdseye rectifier
@@ -31,20 +32,32 @@ pub enum Command {
     Help,
 }
 
-/// Parses process arguments (without the program name).
+/// Parses process arguments (without the program name). Unknown flags and
+/// surplus arguments are errors rather than being mistaken for file names.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
-    let mut args: Vec<String> = args.into_iter().collect();
+    let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|a| HELP_FLAGS.contains(&a.as_str())) {
+        return Ok(Command::Help);
+    }
     let with_grid = args.iter().any(|a| a == GRID_FLAG);
-    args.retain(|a| a != GRID_FLAG);
+    let positional: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != GRID_FLAG).collect();
+    if let Some(flag) = positional.iter().find(|a| a.starts_with('-')) {
+        anyhow::bail!("unknown option {flag}");
+    }
 
-    match args.first().map(String::as_str) {
-        Some("-h" | "--help") => Ok(Command::Help),
-        Some("export") => {
-            let project = args.get(1).context("export needs a project file")?.into();
-            let output = args.get(2).map_or(DEFAULT_EXPORT_FILE, String::as_str).into();
-            Ok(Command::Export { project, output, with_grid })
+    match positional.as_slice() {
+        ["export", project] => {
+            Ok(Command::Export { project: project.into(), output: DEFAULT_EXPORT_FILE.into(), with_grid })
         }
-        first => Ok(Command::Gui { initial_file: first.map(PathBuf::from) }),
+        ["export", project, output] => {
+            Ok(Command::Export { project: project.into(), output: output.into(), with_grid })
+        }
+        ["export"] => anyhow::bail!("export needs a project file"),
+        ["export", ..] => anyhow::bail!("export takes a project file and an optional output file"),
+        _ if with_grid => anyhow::bail!("{GRID_FLAG} only applies to export"),
+        [] => Ok(Command::Gui { initial_file: None }),
+        [file] => Ok(Command::Gui { initial_file: Some(file.into()) }),
+        _ => anyhow::bail!("the GUI takes at most one file"),
     }
 }
 
@@ -96,7 +109,7 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
         map.canvas.width,
         map.canvas.height,
         map.canvas.pixels_per_meter,
-        layers.len(),
+        layers.iter().filter(|l| l.adjustment.enabled).count(),
     );
     Ok(())
 }
@@ -141,6 +154,15 @@ mod tests {
         assert_eq!(output, Path::new(DEFAULT_EXPORT_FILE));
         assert!(!with_grid);
         assert!(parse_args(args(&["export"])).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_surplus_arguments() {
+        assert!(parse_args(args(&["--gird"])).is_err());
+        assert!(parse_args(args(&["export", "p.json", "o.png", "extra"])).is_err());
+        assert!(parse_args(args(&["a.jpg", "b.jpg"])).is_err());
+        assert!(parse_args(args(&["--grid", "a.jpg"])).is_err());
+        assert!(matches!(parse_args(args(&["export", "p.json", "--help"])), Ok(Command::Help)));
     }
 
     #[test]

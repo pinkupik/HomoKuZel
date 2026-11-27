@@ -97,8 +97,7 @@ pub fn calibrate(
 pub fn visible_ground_extent((width, height): (u32, u32), img_to_world: &ForwardProjection) -> Option<WorldExtent> {
     let (w, h) = (f64::from(width), f64::from(height));
     let image_outline = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
-    let visible = img_to_world.clip_to_front(&image_outline);
-    WorldExtent::from_points(visible.into_iter().filter_map(|p| img_to_world.apply(p)))
+    WorldExtent::from_points(img_to_world.project_visible(&image_outline))
 }
 
 #[cfg(test)]
@@ -126,6 +125,59 @@ mod tests {
                 PointRecord { label: format!("P{i}"), pixel_u: u, pixel_v: v, world_x: x, world_y: y }
             })
             .collect()
+    }
+
+    /// Reference points below a horizon at row `horizon_v` of a 640x480
+    /// photo (depth `horizon_v - v` scaled by `tilt`).
+    fn points_below_horizon(horizon_v: f64, tilt: f64) -> Vec<PointRecord> {
+        #[rustfmt::skip]
+        let h = Matrix3::new(
+            0.02, 0.0, -6.4,
+            0.0, 0.01, -4.0,
+            0.0, -tilt, tilt * horizon_v,
+        );
+        let near = 470.0;
+        let far = horizon_v + (near - horizon_v) * 0.4;
+        [(100.0, near), (540.0, near), (500.0, far), (140.0, far), (320.0, (near + far) / 2.0)]
+            .iter()
+            .map(|&(u, v)| {
+                let (x, y) = transform_point(&h, (u, v));
+                PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: x, world_y: y }
+            })
+            .collect()
+    }
+
+    /// When the horizon is inside the frame the visible ground is unbounded,
+    /// so the range limit must be reached on at least one side.
+    #[test]
+    fn extent_reaches_range_limit_whenever_horizon_is_in_frame() {
+        let range = 50.0;
+        let mut failures = Vec::new();
+        for horizon_v in (20..=440).step_by(7).map(f64::from) {
+            for tilt in [0.001, 0.01, 0.37] {
+                let points = points_below_horizon(horizon_v, tilt);
+                let cal = calibrate(&points, (640, 480), range).unwrap();
+                let reference = WorldExtent::from_points(points.iter().map(|p| (p.world_x, p.world_y))).unwrap();
+                let e = cal.image_extent;
+                let reach = [
+                    e.x_max - reference.x_max,
+                    reference.x_min - e.x_min,
+                    e.y_max - reference.y_max,
+                    reference.y_min - e.y_min,
+                ]
+                .into_iter()
+                .fold(f64::MIN, f64::max);
+                if (reach - range).abs() > 1e-6 {
+                    failures.push((horizon_v, tilt, reach));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} cases stop short of the range: {:?}",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
     }
 
     #[test]

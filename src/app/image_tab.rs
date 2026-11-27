@@ -21,7 +21,6 @@ const TITLE_ELLIPSIS: &str = "…";
 const NO_IMAGE_HINT: &str = "Load an image to begin.";
 
 pub struct LoadedImage {
-    pub path: PathBuf,
     pub pixels: RgbaImage,
     pub texture: TextureHandle,
 }
@@ -58,6 +57,9 @@ pub struct ImageTab {
     /// Unique for the session; keeps texture names distinct.
     pub id: usize,
     pub name: String,
+    /// The photo this tab refers to. Kept even when it failed to load, so
+    /// saving the project never drops the reference.
+    pub image_path: Option<PathBuf>,
     pub image: Option<LoadedImage>,
     pub points: Vec<PointRecord>,
     pub pending: Option<PendingPoint>,
@@ -78,6 +80,7 @@ impl ImageTab {
         Self {
             id,
             name: format!("Image {id}"),
+            image_path: None,
             image: None,
             points: Vec::new(),
             pending: None,
@@ -102,13 +105,16 @@ impl ImageTab {
         project_file: &Path,
     ) -> (Self, Option<anyhow::Error>) {
         let mut tab = Self::new(id);
-        tab.name = record.name;
+        if !record.name.is_empty() {
+            tab.name = record.name;
+        }
         tab.points = record.points;
         tab.adjustment = record.adjustment;
         tab.dirty = true;
 
         let load_error = record.image_path.and_then(|stored| {
             let path = project::resolve_image_path(project_file, &stored);
+            tab.image_path = Some(path.clone());
             tab.attach_image(ctx, &path).err()
         });
         (tab, load_error)
@@ -117,7 +123,7 @@ impl ImageTab {
     pub fn to_record(&self, project_file: &Path) -> ImageTabRecord {
         ImageTabRecord {
             name: self.name.clone(),
-            image_path: self.image.as_ref().map(|img| project::portable_image_path(project_file, &img.path)),
+            image_path: self.image_path.as_deref().map(|path| project::portable_image_path(project_file, path)),
             points: self.points.clone(),
             adjustment: self.adjustment.clone(),
         }
@@ -140,10 +146,12 @@ impl ImageTab {
     }
 
     /// Loads pixels and texture only; leaves points and settings untouched.
+    /// On failure the tab keeps whatever image (and path) it had.
     fn attach_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<()> {
         let pixels = image::open(path)?.into_rgba8();
         let texture = assets::upload_rgba(ctx, format!("src_image_{}", self.id), &pixels);
-        self.image = Some(LoadedImage { path: path.to_path_buf(), pixels, texture });
+        self.image = Some(LoadedImage { pixels, texture });
+        self.image_path = Some(path.to_path_buf());
         Ok(())
     }
 
@@ -156,7 +164,7 @@ impl ImageTab {
     }
 
     pub fn image_dir(&self) -> Option<&Path> {
-        self.image.as_ref().and_then(|img| img.path.parent())
+        self.image_path.as_deref().and_then(Path::parent)
     }
 
     /// Tab-bar label: 1-based position plus the name, shortened on a
@@ -349,6 +357,10 @@ mod tests {
         let (tab, error) = ImageTab::from_record(&ctx, 1, record, Path::new("project.json"));
         assert!(error.is_some());
         assert_eq!(tab.points.len(), 2);
+
+        // Saving must not drop the reference to the photo that is missing.
+        let saved = tab.to_record(Path::new("project.json"));
+        assert_eq!(saved.image_path.as_deref(), Some(Path::new("does/not/exist.jpg")));
     }
 
     #[test]

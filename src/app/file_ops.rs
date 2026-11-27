@@ -66,13 +66,11 @@ impl HomoKuzelApp {
         self.open_image_in(ctx, target, &path);
     }
 
+    /// Adds a tab for a picked photo; cancelling the picker adds nothing.
     pub(super) fn add_image_tab_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = dialogs::pick_image(self.start_dir().as_deref()) else { return };
         let index = self.push_tab();
-        match dialogs::pick_image(self.start_dir().as_deref()) {
-            Some(path) => self.open_image_in(ctx, index, &path),
-            None => self.select(ActiveTab::Image(index)),
-        }
-        self.merged.dirty = true;
+        self.open_image_in(ctx, index, &path);
     }
 
     pub(super) fn handle_dropped_files(&mut self, ctx: &egui::Context) {

@@ -61,16 +61,21 @@ impl ForwardProjection {
         (p.z * self.sign >= self.min_depth).then(|| (p.x / p.z, p.y / p.z))
     }
 
-    /// `self ∘ affine`: first applies `affine` (whose last row must be
-    /// `[0, 0, 1]`, so it never changes depth sign), then this projection.
-    pub fn after_affine(&self, affine: &Matrix3<f64>) -> Self {
-        debug_assert!(affine.row(2) == Matrix3::identity().row(2), "not an affine matrix");
-        Self { matrix: self.matrix * affine, ..*self }
+    /// Maps the visible part of a convex polygon: clips it to the in-front
+    /// half-plane, then projects the remaining vertices.
+    ///
+    /// Clipped vertices lie exactly on the clip line, where the depth equals
+    /// `min_depth` (far above rounding noise and of the right sign), so they
+    /// are projected directly. Re-testing them with [`Self::apply`] would put
+    /// the same threshold on both sides of a rounding error and drop about
+    /// half of them, losing the far side of the visible ground.
+    pub fn project_visible(&self, polygon: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        self.clip_to_front(polygon).into_iter().map(|p| transform_point(&self.matrix, p)).collect()
     }
 
     /// Clips a convex polygon (in source space) to the in-front half-plane
     /// (Sutherland–Hodgman against the single line `depth == 0`).
-    pub fn clip_to_front(&self, polygon: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    fn clip_to_front(&self, polygon: &[(f64, f64)]) -> Vec<(f64, f64)> {
         let mut clipped = Vec::with_capacity(polygon.len() + 1);
         for (i, &current) in polygon.iter().enumerate() {
             let next = polygon[(i + 1) % polygon.len()];
@@ -132,6 +137,10 @@ impl WorldExtent {
 
     pub fn corners(&self) -> [(f64, f64); 4] {
         [(self.x_min, self.y_min), (self.x_max, self.y_min), (self.x_max, self.y_max), (self.x_min, self.y_max)]
+    }
+
+    pub fn contains(&self, (x, y): (f64, f64)) -> bool {
+        (self.x_min..=self.x_max).contains(&x) && (self.y_min..=self.y_max).contains(&y)
     }
 
     pub fn center(&self) -> (f64, f64) {
@@ -310,24 +319,13 @@ mod tests {
         assert_eq!(clipped.len(), 4);
         for p in &clipped {
             assert!(p.1 >= 300.0 - 1e-6, "vertex {p:?} beyond horizon");
-            assert!(proj.apply(*p).is_some(), "clipped vertex {p:?} must stay projectable");
         }
+        let projected = proj.project_visible(&image);
+        assert_eq!(projected.len(), clipped.len(), "every clipped vertex must be projected");
+        assert!(projected.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
         // Entirely in front: unchanged.
         let lower = [(0.0, 400.0), (640.0, 400.0), (640.0, 480.0), (0.0, 480.0)];
         assert_eq!(proj.clip_to_front(&lower), lower.to_vec());
-    }
-
-    #[test]
-    fn after_affine_composes_in_order() {
-        let proj = horizon_projection();
-        #[rustfmt::skip]
-        let shift = Matrix3::new(
-            1.0, 0.0, 5.0,
-            0.0, 1.0, 7.0,
-            0.0, 0.0, 1.0,
-        );
-        let (a, b) = (proj.after_affine(&shift).apply((315.0, 443.0)).unwrap(), proj.apply((320.0, 450.0)).unwrap());
-        assert!((a.0 - b.0).abs() < EPS && (a.1 - b.1).abs() < EPS, "{a:?} != {b:?}");
     }
 
     #[test]

@@ -62,6 +62,8 @@ impl Default for LayerAdjustment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageTabRecord {
+    /// Display name; empty means "derive one" (see the GUI's tab restore).
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub image_path: Option<PathBuf>,
@@ -110,7 +112,10 @@ impl Project {
         temp_name.push(".tmp");
         let temp = PathBuf::from(temp_name);
         std::fs::write(&temp, json).with_context(|| format!("writing {}", temp.display()))?;
-        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))
+        std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display())).inspect_err(|_| {
+            // Best effort: the original is intact; don't leave the temp file around.
+            let _ = std::fs::remove_file(&temp);
+        })
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {

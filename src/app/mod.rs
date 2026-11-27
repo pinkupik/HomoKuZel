@@ -143,6 +143,12 @@ impl HomoKuzelApp {
         }
         self.merged.selected_layer = index_after_removal(self.merged.selected_layer, index);
         self.merged.dirty = true;
+        // Show the newly active tab's status, not the closed tab's.
+        self.select(self.active);
+    }
+
+    fn awaiting_dialog_input(&self) -> bool {
+        self.tabs.iter().any(|t| t.pending.is_some())
     }
 
     // ----- Actions ----------------------------------------------------------
@@ -226,7 +232,8 @@ impl eframe::App for HomoKuzelApp {
         let ctx = ui.ctx().clone();
         self.handle_dropped_files(&ctx);
 
-        let mut actions = shortcuts::pressed(&ctx);
+        // While a dialog waits for input, shortcuts must not act behind it.
+        let mut actions = if self.awaiting_dialog_input() { Vec::new() } else { shortcuts::pressed(&ctx) };
         actions.extend(self.toolbar(ui));
         match self.active {
             ActiveTab::Image(i) => actions.extend(self.image_tab_ui(ui, i)),

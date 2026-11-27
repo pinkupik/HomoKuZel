@@ -73,9 +73,9 @@ All transforms are `nalgebra::Matrix3<f64>`, applied with `geometry::transform_p
 3. **Global world metres**: the merged-map frame. `warp::layer_adjustment_matrix(image_extent, adj)` maps local → global (scale and rotation about the extent centre, then offset). The default adjustment is the identity.
 4. **Canvas pixel**: `CanvasTransform { extent (margin included), pixels_per_meter, width, height }`, with `world_to_canvas` and `canvas_to_world_matrix`. **Y is flipped.** `CanvasTransform::fit` lowers the ppm when the canvas would exceed the cap (`PREVIEW_MAX_CANVAS_DIM` = 3000, `EXPORT_MAX_CANVAS_DIM` = 8000). Always use the returned transform, never the requested ppm.
 
-The renderer inverse-maps each canvas pixel with `world_to_img.after_affine(adjustment⁻¹ · canvas_to_world)`, skips behind-camera samples, then takes a bilinear sample and composites with "over" in tab order. It is parallel over rows (rayon `par_chunks_mut`).
+Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas → layer-local world (`adjustment⁻¹ · canvas_to_world`). It skips the pixel if that point lies outside the layer's range-limited `image_extent`, or if it is behind the camera (`world_to_img.apply`). Otherwise it takes a bilinear sample and composites with "over" in tab order. The range is therefore enforced per layer, even where the margin or other layers extend the canvas. It is parallel over rows (rayon `par_chunks_mut`).
 
-**Horizon handling:** a homography sends the image's horizon line to infinity. Without clipping, sky pixels project to mirrored "ground" and blow up extents. `calibrate` therefore clips the image outline at the horizon (`ForwardProjection::clip_to_front`) and intersects the visible ground with the reference-point bbox grown by `max_range_m`, which is a project setting.
+**Horizon handling:** a homography sends the image's horizon line to infinity. Without clipping, sky pixels project to mirrored "ground" and blow up extents. `calibrate` therefore maps the image outline with `ForwardProjection::project_visible` (clip at the horizon, then project) and intersects the result with the reference-point bbox grown by `max_range_m`, which is a project setting. Don't re-test clipped vertices with `apply`: they lie exactly on its threshold, and rounding would drop about half of them. A horizon sweep test guards this.
 
 **Screen → world** (for cursor readouts and cone placement): `overlay::WorldView { frame, canvas }` provides `screen_to_world` / `world_to_screen`.
 
@@ -110,7 +110,8 @@ The renderer inverse-maps each canvas pixel with `world_to_img.after_affine(adju
 }
 ```
 
-- Every field has a serde default. **New fields must have one too**, so old projects still load.
+- Every field has a serde default (an empty tab `name` gets a generated name). **New fields must have one too**, so old projects still load.
+- A tab keeps its `image_path` even if the photo failed to load, so re-saving never drops the reference.
 - Top-level `image_path`/`points` are the legacy single-image format, migrated into `tabs[0]` on load.
 - On save, an image inside the project folder is stored with a relative path. On load, a relative path is resolved against the project directory first, then the CWD.
 

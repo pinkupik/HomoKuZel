@@ -10,7 +10,7 @@ use nalgebra::Matrix3;
 use rayon::prelude::*;
 
 use crate::calibration::Calibration;
-use crate::geometry::{grid_multiples, grid_step, CanvasTransform, ForwardProjection, WorldExtent};
+use crate::geometry::{grid_multiples, grid_step, transform_point, CanvasTransform, ForwardProjection, WorldExtent};
 use crate::project::LayerAdjustment;
 
 /// Canvas size cap for interactive previews (keeps re-rendering responsive).
@@ -73,8 +73,25 @@ pub fn layer_adjustment_matrix(extent: &WorldExtent, adj: &LayerAdjustment) -> M
 /// Precomputed per-layer sampling state for the render loop.
 struct LayerSampler<'a> {
     src: &'a RgbaImage,
-    canvas_to_img: ForwardProjection,
+    /// Canvas pixel -> layer-local world metres (affine).
+    canvas_to_local: Matrix3<f64>,
+    /// Layer-local ground this layer may paint: its range-limited extent.
+    local_extent: WorldExtent,
+    local_to_img: ForwardProjection,
     opacity: f64,
+}
+
+impl LayerSampler<'_> {
+    /// The layer's colour at a canvas pixel, if the pixel shows ground this
+    /// layer covers (inside its range, in front of the camera, on the photo).
+    fn sample(&self, canvas_px: (f64, f64)) -> Option<Rgba<u8>> {
+        let local = transform_point(&self.canvas_to_local, canvas_px);
+        if !self.local_extent.contains(local) {
+            return None;
+        }
+        let (u, v) = self.local_to_img.apply(local)?;
+        bilinear_sample(self.src, u, v)
+    }
 }
 
 /// Renders all enabled layers onto one canvas covering their adjusted extents
@@ -104,7 +121,9 @@ pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Rend
                 adjustment.try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
             LayerSampler {
                 src: l.src,
-                canvas_to_img: l.calibration.world_to_img.after_affine(&(world_to_local * canvas_to_world)),
+                canvas_to_local: world_to_local * canvas_to_world,
+                local_extent: l.calibration.image_extent,
+                local_to_img: l.calibration.world_to_img,
                 opacity: f64::from(l.adjustment.opacity.clamp(0.0, 1.0)),
             }
         })
@@ -127,9 +146,9 @@ pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Rend
 fn composite_pixel(samplers: &[LayerSampler<'_>], canvas_px: (f64, f64)) -> Rgba<u8> {
     let mut acc = Blend::TRANSPARENT;
     for sampler in samplers {
-        let Some((u, v)) = sampler.canvas_to_img.apply(canvas_px) else { continue };
-        let Some(color) = bilinear_sample(sampler.src, u, v) else { continue };
-        acc.over(color, sampler.opacity);
+        if let Some(color) = sampler.sample(canvas_px) {
+            acc.over(color, sampler.opacity);
+        }
     }
     acc.to_rgba()
 }
@@ -273,7 +292,6 @@ fn blend_pixel(image: &mut RgbaImage, x: u32, y: u32, color: Rgba<u8>) {
 mod tests {
     use super::*;
     use crate::calibration::calibrate;
-    use crate::geometry::transform_point;
     use crate::project::PointRecord;
 
     const EPS: f64 = 1e-6;
@@ -350,6 +368,41 @@ mod tests {
         let max_lines = |pixels: u32| (f64::from(pixels) / EXPORT_GRID_MIN_SPACING_PX) as usize + 1;
         assert!(columns.len() <= max_lines(canvas.width), "{} columns", columns.len());
         assert!(rows.len() <= max_lines(canvas.height), "{} rows", rows.len());
+    }
+
+    /// Ground beyond a layer's range must not be painted, even where the
+    /// canvas extends past it (margin, or other layers).
+    #[test]
+    fn layers_are_not_drawn_beyond_their_range() {
+        #[rustfmt::skip]
+        let h_true = Matrix3::new(
+            0.02, 0.0, -6.4,
+            0.0, 0.01, -4.0,
+            0.0, -0.01, 3.0,
+        );
+        let points: Vec<PointRecord> = [(100.0, 470.0), (540.0, 470.0), (500.0, 380.0), (140.0, 380.0)]
+            .iter()
+            .map(|&(u, v)| {
+                let (x, y) = transform_point(&h_true, (u, v));
+                PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: x, world_y: y }
+            })
+            .collect();
+        let src = RgbaImage::from_pixel(640, 480, Rgba([200, 100, 50, 255]));
+        let range = 2.0;
+        let calibration = calibrate(&points, src.dimensions(), range).unwrap();
+        let layer = MapLayer { src: &src, calibration: &calibration, adjustment: LayerAdjustment::default() };
+        let params = RenderParams { pixels_per_meter: 20.0, margin_m: 10.0, max_canvas_dim: 2000 };
+
+        let map = render_map(&[layer], &params).unwrap();
+        let allowed = calibration.image_extent;
+        let painted_outside = map
+            .image
+            .enumerate_pixels()
+            .filter(|(_, _, px)| px.0[3] > 0)
+            .map(|(x, y, _)| map.canvas.canvas_to_world((f64::from(x) + 0.5, f64::from(y) + 0.5)))
+            .filter(|&w| !allowed.contains(w))
+            .count();
+        assert_eq!(painted_outside, 0, "pixels painted beyond the layer's range");
     }
 
     #[test]
