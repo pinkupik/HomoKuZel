@@ -44,7 +44,8 @@ Pure logic (no egui; unit-tested):
 | `homography.rs` | `solve_homography` (normalized DLT, smallest eigenvector of AᵀA). It rejects non-finite input, a non-unique null space (duplicates) and a near-singular normalized H (collinear layouts). Also `rms_without_each` (outlier hint) |
 | `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
-| `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it), legacy migration, `resolve_image_path` / `portable_image_path` |
+| `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it, `track`), legacy migration, `resolve_image_path` / `portable_image_path` |
+| `track.rs` | `TrackLayout` (cones by `ConeKind`, car `Pose`, start/finish `Line`s), `SimulatorMap` = the simulator JSON field for field (also how projects store the track), `relative_to_car`, `export_warnings`, `load_map`/`save_map`. Fixture: `tests/fixtures/sample_map.json` |
 
 GUI (`src/app/`):
 
@@ -60,7 +61,8 @@ GUI (`src/app/`):
 | `overlay.rs` | `WorldView` (screen ↔ world metres), adaptive grid, axes, cursor coordinate readout |
 | `image_tab.rs` | `ImageTab` state: image, points, calibration, preview. `from_record` / `to_record`, `open_image` vs `attach_image`, `recompute` |
 | `image_view.rs` | Photo panel (markers, drag/click handling), point-entry `Modal`, points table, preview panel |
-| `merge_view.rs` | `MergedMap` state, `render_layers`, map view, layer list and adjustment editor |
+| `merge_view.rs` | `MergedMap` state (incl. `MergeMode::{Align, Track}`), `render_layers`, map view (returns the `ViewFrame`), layer list and adjustment editor |
+| `track_editor.rs` | `TrackEditor`: tools (cone kinds, car, start/finish line), gestures on the map via `WorldView`, drawing, side panel, track undo |
 | `toolbar.rs` | Top panel: buttons, px/m and margin, tab bar, status line. Returns `Action`s |
 | `viewport.rs` | `ImageViewport` (zoom about cursor, pan) and `ViewFrame` (screen ↔ texture mapping). Used by every image view |
 | `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform` and `PreviewQuality`. `store()` reuses the texture; `show()` = view + pan + optional overlay |
@@ -129,11 +131,14 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 - `image` 0.25 decodes JPEGs very slightly differently from 0.24 (≤ 3/255 per channel). Outputs from older versions won't be byte-identical.
 - Oblique photos that see to the horizon render out to `max_range_m` (default 100 m). That is correct, but the area far from the reference points is mostly stretched pixels. Lower the range to trim it.
 
+## Track editor and simulator map
+
+- The Merged Map view has two modes: **Align layers** and **Edit track**. In Edit track, primary clicks and drags edit and middle drag pans (`PanWith::MiddleButton`).
+- Simulator JSON (`SimulatorMap`, fixture `tests/fixtures/sample_map.json`): `car_position [x,y]`, `car_heading` (**radians**, CCW from +X; an assumption, since the sample only shows 0.0), `yellow_cones`/`blue_cones`/`orange_cones`/`big_cones` as `[[x,y],...]`, and `start_line`/`finish_line` as two points or `[]` when unset (export warns). Same frame as the map: +X right, +Y up. A car at the origin with heading 0 has blue cones on its left (+Y).
+- Cones are stored in global world metres and drawn every frame via `WorldView`; they are never baked into textures. Projects store the track in the simulator format (`Project.track`), so there's one format.
+- "Export relative to car" writes the layout in the car's frame (car at the origin, heading 0).
+
 ## Roadmap
 
-- Phase 2 is done: horizon-aware calibration and rendering, range limit, view grid and cursor readout, outlier hint, shortcuts (Ctrl+O/S/Shift+S/L/E/T), persisted preferences.
-- **Phase 3, cone placement tab:** a new `ActiveTab` variant over the merged map. Clicking places a cone, and cones export to a JSON of world XY for the simulator. **The user will provide the target JSON schema; don't invent one.** Notes:
-  - Store cones in global world metres, not pixels, so they survive ppm, margin and adjustment changes.
-  - Draw them each frame with the painter via `overlay::WorldView::world_to_screen`. Place them with `screen_to_world`. Don't bake them into the texture.
-  - Persist them in the project JSON as a new defaulted field. Export the simulator JSON separately.
-  - Likely needs: cone type/colour, select/drag/delete, undo, and an export origin/axes option.
+- Done: Phase 2 (horizon-aware calibration, range limit, overlay, outlier hint, shortcuts, preferences); Batch B (pinned pivot, visible-only rendering with draft quality, unsaved-changes guard, undo); track editor with simulator JSON import/export.
+- Ideas: snapping and auto-ordering of cones, measuring tool, export georeference sidecar for PNGs, Windows console output for the CLI, EXIF orientation.

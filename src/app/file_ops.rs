@@ -10,6 +10,7 @@ use super::merge_view::{self, MergedMap};
 use super::status::Status;
 use super::{dialogs, Action, ActiveTab, HomoKuzelApp, FIRST_TAB_ID};
 use crate::project::Project;
+use crate::track::{self, TrackLayout};
 use crate::warp;
 
 impl HomoKuzelApp {
@@ -141,6 +142,13 @@ impl HomoKuzelApp {
         }
 
         self.settings = project.settings;
+        match TrackLayout::try_from(project.track) {
+            Ok(layout) => self.track.set_layout(layout),
+            Err(e) => {
+                warnings.push(format!("track: {e:#}"));
+                self.track.set_layout(TrackLayout::default());
+            }
+        }
         self.project_path = Some(path.to_path_buf());
         self.prefs.remember_file(path);
         self.merged = MergedMap { dirty: true, ..MergedMap::default() };
@@ -161,6 +169,36 @@ impl HomoKuzelApp {
             )),
             Ok(warnings) => Status::warning(format!("Loaded project with missing images: {}", warnings.join("; "))),
             Err(e) => Status::error(format!("Load failed: {e:#}")),
+        };
+    }
+
+    // ----- Track map ----------------------------------------------------------
+
+    pub(super) fn import_track_dialog(&mut self) {
+        let Some(path) = dialogs::pick_track_map(self.start_dir().as_deref()) else { return };
+        self.status = match track::load_map(&path) {
+            Ok(layout) => {
+                self.prefs.remember_file(&path);
+                self.track.set_layout(layout);
+                Status::success(format!("Imported track from {}", dialogs::display_name(&path)))
+            }
+            Err(e) => Status::error(format!("Import failed: {e:#}")),
+        };
+    }
+
+    pub(super) fn export_track_dialog(&mut self) {
+        let Some(path) = dialogs::save_track_map(self.start_dir().as_deref()) else { return };
+        let layout = self.track.export_layout();
+        self.status = match track::save_map(&layout, &path) {
+            Ok(()) => {
+                self.prefs.remember_file(&path);
+                let name = dialogs::display_name(&path);
+                match layout.export_warnings() {
+                    warnings if warnings.is_empty() => Status::success(format!("Exported track to {name}")),
+                    warnings => Status::warning(format!("Exported track to {name}, but: {}", warnings.join(", "))),
+                }
+            }
+            Err(e) => Status::error(format!("Track export failed: {e:#}")),
         };
     }
 

@@ -12,6 +12,7 @@ const PNG_EXTENSIONS: &[&str] = &["png"];
 pub const DEFAULT_PROJECT_FILE: &str = "project.json";
 pub const DEFAULT_BIRDSEYE_FILE: &str = "homokuzel_output.png";
 pub const DEFAULT_MERGED_FILE: &str = "homokuzel_merged.png";
+pub const DEFAULT_TRACK_FILE: &str = "map.json";
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
@@ -52,6 +53,18 @@ pub fn save_project(start_dir: Option<&Path>, file_name: &str) -> Option<PathBuf
     dialog("Save Project", start_dir)
         .add_filter("HomoKuŽel Project (*.json)", PROJECT_EXTENSIONS)
         .set_file_name(file_name)
+        .save_file()
+        .map(|path| with_extension(path, PROJECT_EXTENSIONS))
+}
+
+pub fn pick_track_map(start_dir: Option<&Path>) -> Option<PathBuf> {
+    dialog("Import Track Map", start_dir).add_filter("Simulator map (*.json)", PROJECT_EXTENSIONS).pick_file()
+}
+
+pub fn save_track_map(start_dir: Option<&Path>) -> Option<PathBuf> {
+    dialog("Export Track Map", start_dir)
+        .add_filter("Simulator map (*.json)", PROJECT_EXTENSIONS)
+        .set_file_name(DEFAULT_TRACK_FILE)
         .save_file()
         .map(|path| with_extension(path, PROJECT_EXTENSIONS))
 }

@@ -62,6 +62,14 @@ cargo build --release
 - Shortcuts: Ctrl+O open image, Ctrl+T add image tab, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+L load project, Ctrl+E export, Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo
 - Unsaved changes are marked with `*` in the title. Loading, quitting, closing a tab with points, clearing points and replacing a calibrated photo all ask before discarding work
 
+### Track editor
+
+In **Merged Map → Edit track** you place the track on the merged map:
+
+- Tools: yellow / blue / orange / big orange cones (click to place, drag to move, right-click to delete), **Car start** (press for position, drag for heading), **Start/Finish line** (drag end to end; ends snap to cones). Middle-drag pans.
+- **Import / Export map JSON** reads and writes the simulator format (`car_position`, `car_heading` in radians, `yellow_cones`, `blue_cones`, `orange_cones`, `big_cones`, `start_line`, `finish_line`). Coordinates are metres in the map frame, or relative to the car if you tick **Export relative to car**.
+- The track is saved inside the project file, and Ctrl+Z / Ctrl+Shift+Z undo and redo edits.
+
 ### Accuracy hints
 
 - **Error**: per-point reprojection error (green < 5 cm, yellow < 20 cm, red beyond).

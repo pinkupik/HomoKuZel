@@ -6,6 +6,7 @@ mod cli;
 mod geometry;
 mod homography;
 mod project;
+mod track;
 mod warp;
 
 use std::path::PathBuf;

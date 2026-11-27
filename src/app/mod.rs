@@ -22,21 +22,24 @@ mod shortcuts;
 mod status;
 mod theme;
 mod toolbar;
+mod track_editor;
 mod units;
 mod viewport;
 
 use std::path::PathBuf;
 
 use egui::TextureHandle;
+use overlay::WorldView;
 
 use crate::project::Project;
 pub use crate::project::RenderSettings;
 use confirm::Confirmation;
 use image_tab::ImageTab;
 use map_preview::PreviewQuality;
-use merge_view::MergedMap;
+use merge_view::{MergeMode, MergedMap};
 use preferences::Preferences;
 use status::Status;
+use track_editor::TrackEditor;
 
 const PHOTO_PANEL_WIDTH_FRACTION: f32 = 0.55;
 const MERGE_PANEL_DEFAULT_WIDTH: f32 = 340.0;
@@ -68,6 +71,9 @@ pub enum Action {
     Export,
     SettingsChanged,
     ClearPoints(usize),
+    ImportTrack,
+    ExportTrack,
+    ClearTrack,
     Undo,
     Redo,
     Quit,
@@ -81,6 +87,7 @@ pub struct HomoKuzelApp {
     settings: RenderSettings,
     prefs: Preferences,
     merged: MergedMap,
+    track: TrackEditor,
     project_path: Option<PathBuf>,
     status: Status,
     /// The project as last saved or loaded; "modified" is a difference from it.
@@ -111,6 +118,7 @@ impl HomoKuzelApp {
             settings: RenderSettings::default(),
             prefs,
             merged: MergedMap::default(),
+            track: TrackEditor::default(),
             project_path: None,
             status: Status::info("Load an image or project to begin."),
             saved_project: Project::default(),
@@ -180,6 +188,9 @@ impl HomoKuzelApp {
                 self.merged.dirty = true;
             }
             Action::ClearPoints(i) => self.tabs[i].clear_points(),
+            Action::ImportTrack => self.import_track_dialog(),
+            Action::ExportTrack => self.export_track_dialog(),
+            Action::ClearTrack => self.track.layout = Default::default(),
             Action::Undo => self.undo_redo(UndoDirection::Undo),
             Action::Redo => self.undo_redo(UndoDirection::Redo),
             Action::Quit => self.quit(ctx),
@@ -191,6 +202,10 @@ impl HomoKuzelApp {
             ActiveTab::Image(i) => match direction {
                 UndoDirection::Undo => self.tabs[i].undo_points(),
                 UndoDirection::Redo => self.tabs[i].redo_points(),
+            },
+            ActiveTab::Merge if self.merged.mode == MergeMode::Track => match direction {
+                UndoDirection::Undo => self.track.undo(),
+                UndoDirection::Redo => self.track.redo(),
             },
             ActiveTab::Merge => false,
         };
@@ -204,8 +219,10 @@ impl HomoKuzelApp {
     /// focus, so a drag or a typed number becomes a single step.
     fn observe_edits(&mut self, ctx: &egui::Context) {
         let editing = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
-        if let ActiveTab::Image(i) = self.active {
-            self.tabs[i].observe_point_edits(editing);
+        match self.active {
+            ActiveTab::Image(i) => self.tabs[i].observe_point_edits(editing),
+            ActiveTab::Merge if self.merged.mode == MergeMode::Track => self.track.observe_edits(editing),
+            ActiveTab::Merge => {}
         }
     }
 
@@ -261,18 +278,36 @@ impl HomoKuzelApp {
         action.or(table_action)
     }
 
-    fn merge_tab_ui(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::right("merge_controls_panel")
+    fn merge_tab_ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let action = egui::Panel::right("merge_controls_panel")
             .resizable(true)
             .default_size(MERGE_PANEL_DEFAULT_WIDTH)
             .min_size(MERGE_PANEL_MIN_WIDTH)
             .show(ui, |ui| {
-                if merge_view::layer_controls(ui, &mut self.tabs, &mut self.merged.selected_layer) {
-                    self.merged.dirty = true;
+                merge_view::mode_selector(ui, &mut self.merged.mode);
+                match self.merged.mode {
+                    MergeMode::Align => {
+                        if merge_view::layer_controls(ui, &mut self.tabs, &mut self.merged.selected_layer) {
+                            self.merged.dirty = true;
+                        }
+                        None
+                    }
+                    MergeMode::Track => self.track.panel(ui),
                 }
-            });
+            })
+            .inner;
+
         let show_grid = self.prefs.show_view_grid;
-        egui::CentralPanel::default().show(ui, |ui| merge_view::map_view(ui, &mut self.merged, show_grid));
+        egui::CentralPanel::default().show(ui, |ui| {
+            let mode = self.merged.mode;
+            if let Some((frame, preview)) = merge_view::map_view(ui, &mut self.merged, show_grid) {
+                if mode == MergeMode::Track {
+                    let view = WorldView { frame: &frame, canvas: &preview.canvas };
+                    self.track.interact_and_draw(ui, &view);
+                }
+            }
+        });
+        action
     }
 }
 
@@ -289,7 +324,7 @@ impl eframe::App for HomoKuzelApp {
         actions.extend(self.toolbar(ui));
         match self.active {
             ActiveTab::Image(i) => actions.extend(self.image_tab_ui(ui, i)),
-            ActiveTab::Merge => self.merge_tab_ui(ui),
+            ActiveTab::Merge => actions.extend(self.merge_tab_ui(ui)),
         }
         for action in actions {
             self.request(&ctx, action);

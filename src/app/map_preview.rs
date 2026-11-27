@@ -13,6 +13,15 @@ use crate::warp::{self, RenderedMap};
 /// result in a side panel, a fraction of the full preview's per-frame cost.
 const DRAFT_PREVIEW_MAX_CANVAS_DIM: u32 = 1024;
 
+/// Which mouse button drags the view around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanWith {
+    /// Any button: the view has no other use for dragging.
+    AnyButton,
+    /// Middle button only: primary drags edit things drawn on the map.
+    MiddleButton,
+}
+
 /// Resolution of a live preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewQuality {
@@ -75,9 +84,13 @@ impl MapPreview {
 
     /// Shows the map in a pannable, zoomable view, optionally with the
     /// metric grid and cursor coordinates on top.
-    pub fn show(&self, ui: &mut egui::Ui, viewport: &mut ImageViewport, show_grid: bool) -> ViewFrame {
+    pub fn show(&self, ui: &mut egui::Ui, viewport: &mut ImageViewport, show_grid: bool, pan: PanWith) -> ViewFrame {
         let frame = viewport.show(ui, &self.texture, theme::MAP_BACKGROUND);
-        if frame.response.dragged() {
+        let panning = match pan {
+            PanWith::AnyButton => frame.response.dragged(),
+            PanWith::MiddleButton => frame.response.dragged_by(egui::PointerButton::Middle),
+        };
+        if panning {
             viewport.pan_by(frame.response.drag_delta());
         }
         if show_grid {

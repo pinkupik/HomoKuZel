@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::homography::Correspondence;
+use crate::track::SimulatorMap;
 
 pub const DEFAULT_PIXELS_PER_METER: f64 = 25.0;
 pub const DEFAULT_MARGIN_M: f64 = 4.0;
@@ -107,6 +108,9 @@ pub struct Project {
     /// Stored as top-level `pixels_per_meter`, `margin_m`, `max_range_m`.
     #[serde(flatten)]
     pub settings: RenderSettings,
+    /// Cones, car pose and timing lines, in the simulator's map format.
+    #[serde(default)]
+    pub track: SimulatorMap,
 
     // Legacy single-image fields: read for migration, never written.
     #[serde(default, skip_serializing)]
@@ -220,6 +224,7 @@ mod tests {
                 adjustment: LayerAdjustment { rotation_deg: 120.0, ..LayerAdjustment::default() },
             }],
             settings: RenderSettings { pixels_per_meter: 12.0, margin_m: 1.5, max_range_m: 3000.0 },
+            track: serde_json::from_str(include_str!("../tests/fixtures/sample_map.json")).unwrap(),
             ..Project::default()
         };
         project.save(&file).unwrap();

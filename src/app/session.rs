@@ -9,6 +9,7 @@ use std::path::Path;
 use super::confirm::{self, Choice, Confirmation};
 use super::{dialogs, Action, ActiveTab, HomoKuzelApp, APP_TITLE};
 use crate::project::Project;
+use crate::track::SimulatorMap;
 
 const UNSAVED_PROJECT_NAME: &str = "untitled";
 const MODIFIED_MARKER: &str = " *";
@@ -20,6 +21,7 @@ impl HomoKuzelApp {
         Project {
             tabs: self.tabs.iter().map(|t| t.to_record(project_file)).collect(),
             settings: self.settings,
+            track: SimulatorMap::from(&self.track.layout),
             ..Project::default()
         }
     }
@@ -48,6 +50,10 @@ impl HomoKuzelApp {
             Action::CloseTab(i) => self.tabs.get(*i).filter(|t| !t.points.is_empty()).and_then(|t| {
                 discard(format!("Close \"{}\"? Its {} reference points will be lost.", t.name, t.points.len()))
             }),
+            Action::ClearTrack => discard("Delete all cones, the car pose and the timing lines?".to_string()),
+            Action::ImportTrack if !self.track.layout.is_empty() => {
+                discard("Importing replaces the current track layout.".to_string())
+            }
             Action::ClearPoints(i) => self
                 .tabs
                 .get(*i)
@@ -135,6 +141,9 @@ mod tests {
         assert!(!app.is_modified());
         app.settings.max_range_m += 1.0;
         assert!(app.is_modified(), "settings are part of the project");
+        app.mark_saved();
+        app.track.layout.cones.push(crate::track::Cone { kind: crate::track::ConeKind::Big, position: [1.0, 1.0] });
+        assert!(app.is_modified(), "the track is part of the project");
     }
 
     #[test]
@@ -154,5 +163,9 @@ mod tests {
         assert!(app.confirmation_for(&Action::OpenFile("x.json".into())).is_some());
         assert!(app.confirmation_for(&Action::OpenFile("x.png".into())).is_none(), "images open in a free tab");
         assert!(app.confirmation_for(&Action::SaveProject).is_none());
+        assert!(app.confirmation_for(&Action::ImportTrack).is_none(), "empty track: nothing to replace");
+        app.track.layout.car.heading_rad = 1.0;
+        assert!(app.confirmation_for(&Action::ImportTrack).is_some());
+        assert!(app.confirmation_for(&Action::ClearTrack).is_some());
     }
 }

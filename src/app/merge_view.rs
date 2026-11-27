@@ -4,10 +4,11 @@
 use egui::{DragValue, RichText, Slider};
 
 use super::image_tab::ImageTab;
-use super::map_preview::{MapPreview, PreviewQuality};
+use super::map_preview::{MapPreview, PanWith, PreviewQuality};
 use super::status::Status;
 use super::theme;
 use super::viewport::ImageViewport;
+use super::viewport::ViewFrame;
 use super::RenderSettings;
 use crate::calibration::MIN_POINTS;
 use crate::project::LayerAdjustment;
@@ -25,8 +26,19 @@ const ROTATION_DRAG_SPEED: f64 = 0.1;
 const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=10.0;
 const SCALE_DRAG_SPEED: f64 = 0.002;
 
+/// What the Merged Map view is being used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MergeMode {
+    /// Align the photo layers to each other.
+    #[default]
+    Align,
+    /// Place cones, the car and timing lines on the merged map.
+    Track,
+}
+
 #[derive(Default)]
 pub struct MergedMap {
+    pub mode: MergeMode,
     pub preview: Option<MapPreview>,
     pub viewport: ImageViewport,
     /// A layer or setting changed; recomposite next time the tab is shown.
@@ -75,7 +87,17 @@ pub fn enabled_calibrated_count(tabs: &[ImageTab]) -> usize {
     tabs.iter().filter(|t| t.is_calibrated() && t.adjustment.enabled).count()
 }
 
-pub fn map_view(ui: &mut egui::Ui, merged: &mut MergedMap, show_grid: bool) {
+/// Shows the merged map. Returns the view mapping, for drawing and
+/// interacting on top of it, when there is a map to show.
+pub fn map_view<'a>(
+    ui: &mut egui::Ui,
+    merged: &'a mut MergedMap,
+    show_grid: bool,
+) -> Option<(ViewFrame, &'a MapPreview)> {
+    let pan = match merged.mode {
+        MergeMode::Align => PanWith::AnyButton,
+        MergeMode::Track => PanWith::MiddleButton,
+    };
     ui.horizontal(|ui| {
         ui.label(RichText::new("Merged Map").strong());
         if let Some(preview) = &merged.preview {
@@ -90,7 +112,10 @@ pub fn map_view(ui: &mut egui::Ui, merged: &mut MergedMap, show_grid: bool) {
         if ui.button("Fit").clicked() {
             merged.viewport.reset();
         }
-        ui.label("(scroll to zoom, drag to pan)");
+        ui.label(match pan {
+            PanWith::AnyButton => "(scroll to zoom, drag to pan)",
+            PanWith::MiddleButton => "(scroll to zoom, middle drag to pan)",
+        });
     });
 
     let Some(preview) = &merged.preview else {
@@ -99,9 +124,19 @@ pub fn map_view(ui: &mut egui::Ui, merged: &mut MergedMap, show_grid: bool) {
                 "No calibrated layers to merge. Add at least {MIN_POINTS} points to one or more image tabs."
             ));
         });
-        return;
+        return None;
     };
-    preview.show(ui, &mut merged.viewport, show_grid);
+    let frame = preview.show(ui, &mut merged.viewport, show_grid, pan);
+    Some((frame, preview))
+}
+
+/// Mode switch at the top of the side panel.
+pub fn mode_selector(ui: &mut egui::Ui, mode: &mut MergeMode) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(mode, MergeMode::Align, RichText::new("Align layers").strong());
+        ui.selectable_value(mode, MergeMode::Track, RichText::new("Edit track").strong());
+    });
+    ui.separator();
 }
 
 /// Side panel: layer list and alignment of the selected layer. Returns

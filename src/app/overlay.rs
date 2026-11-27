@@ -40,7 +40,7 @@ impl WorldView<'_> {
     }
 
     /// Screen points per world metre.
-    fn screen_scale(&self) -> f64 {
+    pub fn screen_scale(&self) -> f64 {
         f64::from(self.frame.scale) * self.canvas.pixels_per_meter
     }
 

@@ -4,6 +4,7 @@
 use egui::{Align2, DragValue, FontId, Id, Pos2, RichText, TextureHandle, Vec2};
 
 use super::image_tab::{ImageTab, PendingPoint};
+use super::map_preview::PanWith;
 use super::overlay;
 use super::theme;
 use super::units::format_cm;
@@ -298,5 +299,5 @@ pub fn preview_panel(ui: &mut egui::Ui, tab: &mut ImageTab, show_grid: bool) {
         ui.centered_and_justified(|ui| ui.label(RichText::new(&status.text).color(status.color())));
         return;
     };
-    preview.show(ui, &mut tab.preview_view, show_grid);
+    preview.show(ui, &mut tab.preview_view, show_grid, PanWith::AnyButton);
 }
