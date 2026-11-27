@@ -21,7 +21,7 @@ impl HomoKuzelApp {
         Project {
             tabs: self.tabs.iter().map(|t| t.to_record(project_file)).collect(),
             settings: self.settings,
-            track: SimulatorMap::from(&self.track.layout),
+            track: SimulatorMap::from(self.track.layout()),
             ..Project::default()
         }
     }
@@ -48,7 +48,7 @@ impl HomoKuzelApp {
             Action::LoadProject | Action::Quit if self.is_modified() => unsaved(),
             Action::OpenFile(path) if dialogs::is_project_file(path) => match project::classify_json(path) {
                 Ok(JsonDocument::Project) if self.is_modified() => unsaved(),
-                Ok(JsonDocument::TrackMap) if !self.track.layout.is_empty() => {
+                Ok(JsonDocument::TrackMap) if !self.track.layout().is_empty() => {
                     discard("Importing this track map replaces the current track layout.".to_string())
                 }
                 _ => None,
@@ -57,7 +57,7 @@ impl HomoKuzelApp {
                 discard(format!("Close \"{}\"? Its {} reference points will be lost.", t.name, t.points.len()))
             }),
             Action::ClearTrack => discard("Delete all cones, the car pose and the timing lines?".to_string()),
-            Action::ImportTrack if !self.track.layout.is_empty() => {
+            Action::ImportTrack if !self.track.layout().is_empty() => {
                 discard("Importing replaces the current track layout.".to_string())
             }
             Action::ClearPoints(i) => self
@@ -158,8 +158,21 @@ mod tests {
 
         app.open_path(&ctx, &sample_map());
         assert_eq!(app.tabs[0].points.len(), 1, "photo tabs untouched");
-        assert_eq!(app.track.layout.count(crate::track::ConeKind::Yellow), 99);
+        assert_eq!(app.track.layout().count(crate::track::ConeKind::Yellow), 99);
         assert!(app.confirmation_for(&Action::OpenFile(sample_map())).is_some(), "would replace the track");
+    }
+
+    #[test]
+    fn layer_alignment_can_be_undone() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.select(ActiveTab::Merge);
+        app.tabs[0].adjustment.offset_x = 3.0;
+        app.observe_edits(&ctx);
+        app.perform(&ctx, Action::Undo);
+        assert_eq!(app.tabs[0].adjustment.offset_x, 0.0);
+        app.perform(&ctx, Action::Redo);
+        assert_eq!(app.tabs[0].adjustment.offset_x, 3.0);
     }
 
     #[test]
@@ -177,13 +190,11 @@ mod tests {
     fn a_project_with_a_damaged_track_loads_what_it_can_and_counts_as_modified() {
         let ctx = egui::Context::default();
         let mut app = app();
-        let file = temp_file(
-            "damaged.json",
-            r#"{"tabs": [], "track": {"blue_cones": [[1, 2]], "start_line": [[0, 0]]}}"#,
-        );
+        let file =
+            temp_file("damaged.json", r#"{"tabs": [], "track": {"blue_cones": [[1, 2]], "start_line": [[0, 0]]}}"#);
         let warnings = app.load_project(&ctx, &file).unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(app.track.layout.count(crate::track::ConeKind::Blue), 1, "valid cones kept");
+        assert_eq!(app.track.layout().count(crate::track::ConeKind::Blue), 1, "valid cones kept");
         assert!(app.is_modified(), "saving would change the file, so the user must be told");
     }
 
@@ -198,7 +209,8 @@ mod tests {
         app.settings.max_range_m += 1.0;
         assert!(app.is_modified(), "settings are part of the project");
         app.mark_saved();
-        app.track.layout.cones.push(crate::track::Cone { kind: crate::track::ConeKind::Big, position: [1.0, 1.0] });
+        let cone = crate::track::Cone { kind: crate::track::ConeKind::Big, position: [1.0, 1.0] };
+        app.track.set_layout(crate::track::TrackLayout { cones: vec![cone], ..Default::default() });
         assert!(app.is_modified(), "the track is part of the project");
     }
 
@@ -221,7 +233,7 @@ mod tests {
         assert!(app.confirmation_for(&Action::OpenFile("x.png".into())).is_none(), "images open in a free tab");
         assert!(app.confirmation_for(&Action::SaveProject).is_none());
         assert!(app.confirmation_for(&Action::ImportTrack).is_none(), "empty track: nothing to replace");
-        app.track.layout.car.heading_rad = 1.0;
+        app.track.set_layout(crate::track::TrackLayout { car: Some(Default::default()), ..Default::default() });
         assert!(app.confirmation_for(&Action::ImportTrack).is_some());
         assert!(app.confirmation_for(&Action::ClearTrack).is_some());
     }

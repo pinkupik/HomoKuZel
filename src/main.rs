@@ -19,6 +19,9 @@ fn main() -> anyhow::Result<()> {
     match cli::parse_args(std::env::args().skip(1)) {
         Ok(Command::Gui { initial_file }) => run_gui(initial_file),
         Ok(Command::Export { project, output, with_grid }) => cli::run_export(&project, &output, with_grid),
+        Ok(Command::ExportTrack { project, output, relative_to_car }) => {
+            cli::run_export_track(&project, &output, relative_to_car)
+        }
         Ok(Command::Help) => {
             print!("{}", cli::USAGE);
             Ok(())

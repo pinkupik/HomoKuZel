@@ -41,6 +41,9 @@ cargo build --release
 
 # Headless export from a saved project
 ./target/release/homokuzel export project.json output.png --grid
+
+# Write the project's track as a simulator map
+./target/release/homokuzel export-track project.json map.json [--relative-to-car]
 ```
 
 ### GUI workflow
@@ -66,7 +69,8 @@ cargo build --release
 
 In **Merged Map → Edit track** you place the track on the merged map:
 
-- Tools: yellow / blue / orange / big orange cones (click to place, drag to move, right-click to delete), **Car start** (press for position, drag for heading), **Start/Finish line** (drag end to end; ends snap to cones). Middle-drag pans.
+- Tools: yellow / blue / orange / big orange cones (click to place, click an existing cone to change its colour, drag to move, right-click or Delete to remove), **Car start** (press for position, drag for heading), **Start/Finish line** (drag end to end; ends snap to cones; each line has a Clear button). Middle-drag pans.
+- Works before any photo is calibrated: the map then shows an empty world around the track. Opening or dropping a map `.json` imports it as the track.
 - **Import / Export map JSON** reads and writes the simulator format (`car_position`, `car_heading` in radians, `yellow_cones`, `blue_cones`, `orange_cones`, `big_cones`, `start_line`, `finish_line`). Coordinates are metres in the map frame, or relative to the car if you tick **Export relative to car**.
 - The track is saved inside the project file, and Ctrl+Z / Ctrl+Shift+Z undo and redo edits.
 

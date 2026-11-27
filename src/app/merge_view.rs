@@ -11,10 +11,13 @@ use super::viewport::ImageViewport;
 use super::viewport::ViewFrame;
 use super::RenderSettings;
 use crate::calibration::MIN_POINTS;
+use crate::geometry::WorldExtent;
 use crate::project::LayerAdjustment;
 use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
 
 const MERGED_TEXTURE_NAME: &str = "merged_map";
+/// World area shown when there is neither a calibrated photo nor a track.
+const EMPTY_WORLD_EXTENT: WorldExtent = WorldExtent { x_min: -50.0, x_max: 50.0, y_min: -50.0, y_max: 50.0 };
 const LAYER_LIST_MAX_HEIGHT: f32 = 180.0;
 
 // Ranges limit dragging only; values outside them (e.g. from a hand-edited
@@ -52,27 +55,33 @@ impl MergedMap {
         self.dirty || self.preview.as_ref().is_some_and(|p| p.needs_upgrade(quality))
     }
 
+    /// Re-renders the composite. Without any calibrated layer an empty
+    /// world around `track_bounds` is shown, so a track can still be edited.
     pub fn recompute(
         &mut self,
         ctx: &egui::Context,
         tabs: &[ImageTab],
         settings: &RenderSettings,
         quality: PreviewQuality,
+        track_bounds: Option<WorldExtent>,
     ) -> Status {
         self.dirty = false;
-        match render_layers(tabs, settings, quality.max_canvas_dim()) {
-            Some(map) => MapPreview::store(&mut self.preview, ctx, MERGED_TEXTURE_NAME, &map, quality),
-            None => self.preview = None,
-        }
+        let max_dim = quality.max_canvas_dim();
+        let map = render_layers(tabs, settings, max_dim).unwrap_or_else(|| {
+            let extent = track_bounds.unwrap_or(EMPTY_WORLD_EXTENT);
+            warp::empty_map(extent, &RenderParams::new(settings, max_dim))
+        });
+        MapPreview::store(&mut self.preview, ctx, MERGED_TEXTURE_NAME, &map, quality);
         self.summary(tabs)
     }
 
     pub fn summary(&self, tabs: &[ImageTab]) -> Status {
-        match &self.preview {
-            Some(preview) => {
-                Status::metric(format!("Merged {} layers | {}", enabled_calibrated_count(tabs), preview.describe()))
-            }
-            None => Status::info("No enabled, calibrated layers to merge."),
+        match (&self.preview, enabled_calibrated_count(tabs)) {
+            (_, 0) => Status::info(
+                "No enabled, calibrated photos yet: showing an empty world (the track can still be edited).",
+            ),
+            (Some(preview), layers) => Status::metric(format!("Merged {layers} layers | {}", preview.describe())),
+            (None, _) => Status::info("Merged map not rendered yet."),
         }
     }
 }
@@ -120,9 +129,7 @@ pub fn map_view<'a>(
 
     let Some(preview) = &merged.preview else {
         ui.centered_and_justified(|ui| {
-            ui.label(format!(
-                "No calibrated layers to merge. Add at least {MIN_POINTS} points to one or more image tabs."
-            ));
+            ui.label(format!("Rendering… (photos need at least {MIN_POINTS} reference points to appear here)."));
         });
         return None;
     };

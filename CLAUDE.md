@@ -141,8 +141,13 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas â†
 - Map import is lenient: a malformed line is dropped with a warning and everything valid is kept (`TrackLayout::from_map`). If a project's track had to be altered on load, the saved baseline stays the on-disk content, so the session shows as modified.
 - While a dialog is open (point entry or confirmation), shortcuts and dropped files are ignored, so a pending confirmation's tab index can't go stale. Index-carrying actions are bounds-safe anyway.
 - "Export relative to car" writes the layout in the car's frame (car at the origin, heading 0).
+- The car is `Option<Pose>`: unplaced in a project means "no car_position key"; export (`SimulatorMap::for_export`) always writes one (origin + warning). Unknown map keys are kept in `extra` and written back.
+- `serde_json` uses `float_roundtrip`: without it, parsing via `serde_json::Value` (as project loading does) changes coordinates in the last digit. A test guards exact round-trips.
+- Without any calibrated photo the merged view shows an empty world (`warp::empty_map`) sized to the track's `bounds()`, so tracks can be imported and edited before calibration.
+- Editor interactions: a cone tool click on an existing cone changes its kind; Delete/Backspace removes the hovered cone; each timing line has its own Clear button. Track and layer-alignment edits have undo (alignment history resets when the tab set changes).
+- CLI: `homokuzel export-track project.json [map.json] [--relative-to-car]`. Flags belong to exactly one subcommand (`COMMAND_FLAGS`).
 
 ## Roadmap
 
 - Done: Phase 2 (horizon-aware calibration, range limit, overlay, outlier hint, shortcuts, preferences); Batch B (pinned pivot, visible-only rendering with draft quality, unsaved-changes guard, undo); track editor with simulator JSON import/export.
-- Ideas: snapping and auto-ordering of cones, measuring tool, export georeference sidecar for PNGs, Windows console output for the CLI, EXIF orientation.
+- Ideas: auto-ordering cones into boundaries, measuring tool, multi-select, export georeference sidecar for PNGs, Windows console output for the CLI, EXIF orientation, caching `is_modified` instead of snapshotting every frame.

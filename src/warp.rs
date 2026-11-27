@@ -83,6 +83,13 @@ pub fn layer_adjustment_matrix(pivot: (f64, f64), adj: &LayerAdjustment) -> Matr
     m
 }
 
+/// A transparent canvas covering `extent` plus the margin: the backdrop for
+/// working in world coordinates before any photo is calibrated.
+pub fn empty_map(extent: WorldExtent, params: &RenderParams) -> RenderedMap {
+    let canvas = CanvasTransform::fit(extent.expanded(params.margin_m), params.pixels_per_meter, params.max_canvas_dim);
+    RenderedMap { image: RgbaImage::new(canvas.width, canvas.height), canvas }
+}
+
 /// Precomputed per-layer sampling state for the render loop.
 struct LayerSampler<'a> {
     src: &'a RgbaImage,

@@ -152,7 +152,8 @@ impl Project {
         if !looks_like_project(&value) {
             anyhow::bail!("{} is not a HomoKuŽel project (no \"tabs\")", path.display());
         }
-        let mut project: Project = serde_json::from_value(value).with_context(|| format!("parsing {}", path.display()))?;
+        let mut project: Project =
+            serde_json::from_value(value).with_context(|| format!("parsing {}", path.display()))?;
         if project.tabs.is_empty() {
             if let Some(img_path) = project.image_path.take() {
                 let points = project.points.take().unwrap_or_default();

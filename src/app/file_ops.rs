@@ -164,8 +164,9 @@ impl HomoKuzelApp {
             // unsaved change instead of silently vanishing on the next save.
             self.saved_project.track = on_disk_track;
         }
-        // Whatever was pending referred to the previous session.
+        // Whatever was pending or undoable referred to the previous session.
         self.confirmation = None;
+        self.reset_alignment_history();
         Ok(warnings)
     }
 
@@ -194,6 +195,8 @@ impl HomoKuzelApp {
             Ok(imported) => {
                 self.prefs.remember_file(path);
                 self.track.set_layout(imported.layout);
+                // Without photos the empty-world backdrop is sized to the track.
+                self.merged.dirty = true;
                 self.merged.mode = MergeMode::Track;
                 self.select(ActiveTab::Merge);
                 let name = dialogs::display_name(path);

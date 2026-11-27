@@ -29,10 +29,11 @@ mod viewport;
 use std::path::PathBuf;
 
 use egui::TextureHandle;
+use history::History;
 use overlay::WorldView;
 
-use crate::project::Project;
 pub use crate::project::RenderSettings;
+use crate::project::{LayerAdjustment, Project};
 use confirm::Confirmation;
 use image_tab::ImageTab;
 use map_preview::PreviewQuality;
@@ -88,6 +89,9 @@ pub struct HomoKuzelApp {
     prefs: Preferences,
     merged: MergedMap,
     track: TrackEditor,
+    /// Undo for layer alignment; one entry per tab, so it is reset whenever
+    /// the set of tabs changes.
+    alignment_history: History<Vec<LayerAdjustment>>,
     project_path: Option<PathBuf>,
     status: Status,
     /// The project as last saved or loaded; "modified" is a difference from it.
@@ -119,6 +123,7 @@ impl HomoKuzelApp {
             prefs,
             merged: MergedMap::default(),
             track: TrackEditor::default(),
+            alignment_history: History::new(Vec::new()),
             project_path: None,
             status: Status::info("Load an image or project to begin."),
             saved_project: Project::default(),
@@ -126,8 +131,31 @@ impl HomoKuzelApp {
             quit_confirmed: false,
             window_title: String::new(),
         };
+        app.reset_alignment_history();
         app.mark_saved();
         app
+    }
+
+    fn alignments(&self) -> Vec<LayerAdjustment> {
+        self.tabs.iter().map(|t| t.adjustment.clone()).collect()
+    }
+
+    fn reset_alignment_history(&mut self) {
+        self.alignment_history.reset(self.alignments());
+    }
+
+    fn undo_alignment(&mut self, direction: UndoDirection) -> bool {
+        let current = self.alignments();
+        let restored = match direction {
+            UndoDirection::Undo => self.alignment_history.undo(&current),
+            UndoDirection::Redo => self.alignment_history.redo(&current),
+        };
+        let Some(adjustments) = restored else { return false };
+        for (tab, adjustment) in self.tabs.iter_mut().zip(adjustments) {
+            tab.adjustment = adjustment;
+        }
+        self.merged.dirty = true;
+        true
     }
 
     // ----- Tabs -------------------------------------------------------------
@@ -135,6 +163,7 @@ impl HomoKuzelApp {
     fn push_tab(&mut self) -> usize {
         self.tabs.push(ImageTab::new(self.next_tab_id));
         self.next_tab_id += 1;
+        self.reset_alignment_history();
         self.tabs.len() - 1
     }
 
@@ -155,6 +184,7 @@ impl HomoKuzelApp {
             return;
         }
         self.tabs.remove(index);
+        self.reset_alignment_history();
         if let ActiveTab::Image(current) = self.active {
             self.active = ActiveTab::Image(index_after_removal(current, index));
         }
@@ -194,7 +224,7 @@ impl HomoKuzelApp {
             }
             Action::ImportTrack => self.import_track_dialog(),
             Action::ExportTrack => self.export_track_dialog(),
-            Action::ClearTrack => self.track.layout = Default::default(),
+            Action::ClearTrack => self.track.clear(),
             Action::Undo => self.undo_redo(UndoDirection::Undo),
             Action::Redo => self.undo_redo(UndoDirection::Redo),
             Action::Quit => self.quit(ctx),
@@ -207,11 +237,11 @@ impl HomoKuzelApp {
                 UndoDirection::Undo => self.tabs[i].undo_points(),
                 UndoDirection::Redo => self.tabs[i].redo_points(),
             },
-            ActiveTab::Merge if self.merged.mode == MergeMode::Track => match direction {
-                UndoDirection::Undo => self.track.undo(),
-                UndoDirection::Redo => self.track.redo(),
+            ActiveTab::Merge => match (self.merged.mode, direction) {
+                (MergeMode::Track, UndoDirection::Undo) => self.track.undo(),
+                (MergeMode::Track, UndoDirection::Redo) => self.track.redo(),
+                (MergeMode::Align, direction) => self.undo_alignment(direction),
             },
-            ActiveTab::Merge => false,
         };
         if !changed {
             self.status = Status::info(direction.nothing_to_do());
@@ -228,6 +258,10 @@ impl HomoKuzelApp {
             ActiveTab::Merge if self.merged.mode == MergeMode::Track => self.track.observe_edits(editing),
             ActiveTab::Merge => {}
         }
+        // Alignment can also change outside the Align view (a replaced photo
+        // resets it), so it is observed always and undone in Align mode.
+        let alignments = self.alignments();
+        self.alignment_history.observe(&alignments, editing);
     }
 
     // ----- Derived state ----------------------------------------------------
@@ -250,7 +284,8 @@ impl HomoKuzelApp {
         match self.active {
             ActiveTab::Image(i) => self.tabs[i].refresh_preview(ctx, &self.settings, quality),
             ActiveTab::Merge if self.merged.needs_refresh(quality) => {
-                status = Some(self.merged.recompute(ctx, &self.tabs, &self.settings, quality));
+                let track_bounds = self.track.layout().bounds();
+                status = Some(self.merged.recompute(ctx, &self.tabs, &self.settings, quality, track_bounds));
             }
             ActiveTab::Merge => {}
         }

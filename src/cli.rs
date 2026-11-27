@@ -1,4 +1,4 @@
-//! Command-line parsing and the headless `export` subcommand.
+//! Command-line parsing and the headless `export` / `export-track` subcommands.
 
 use std::path::{Path, PathBuf};
 
@@ -7,11 +7,18 @@ use image::RgbaImage;
 
 use crate::calibration::{self, Calibration};
 use crate::project::{self, ImageTabRecord, Project};
+use crate::track::{self, ConeKind, TrackLayout};
 use crate::warp::{self, MapLayer, RenderParams};
 
+const EXPORT_COMMAND: &str = "export";
+const EXPORT_TRACK_COMMAND: &str = "export-track";
 const DEFAULT_EXPORT_FILE: &str = "homokuzel_output.png";
+const DEFAULT_TRACK_FILE: &str = "map.json";
 const GRID_FLAG: &str = "--grid";
+const RELATIVE_TO_CAR_FLAG: &str = "--relative-to-car";
 const HELP_FLAGS: &[&str] = &["-h", "--help"];
+/// Every option, with the only command it applies to.
+const COMMAND_FLAGS: &[(&str, &str)] = &[(GRID_FLAG, EXPORT_COMMAND), (RELATIVE_TO_CAR_FLAG, EXPORT_TRACK_COMMAND)];
 
 pub const USAGE: &str = "\
 HomoKuŽel - interactive drone-photo -> metric birdseye rectifier
@@ -24,11 +31,17 @@ USAGE:
         Headless mode: recompute every tab's homography from a saved project
         and write the merged birdseye PNG. No window is opened. Pass --grid to
         bake in the 1 m grid + origin marker, same as the GUI's export checkbox.
+
+    homokuzel export-track <project.json> [map.json] [--relative-to-car]
+        Write the project's track (cones, car start, start/finish lines) as a
+        simulator map JSON. --relative-to-car expresses everything in the car's
+        frame (car at the origin, heading 0).
 ";
 
 pub enum Command {
     Gui { initial_file: Option<PathBuf> },
     Export { project: PathBuf, output: PathBuf, with_grid: bool },
+    ExportTrack { project: PathBuf, output: PathBuf, relative_to_car: bool },
     Help,
 }
 
@@ -39,26 +52,61 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Comm
     if args.iter().any(|a| HELP_FLAGS.contains(&a.as_str())) {
         return Ok(Command::Help);
     }
-    let with_grid = args.iter().any(|a| a == GRID_FLAG);
-    let positional: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != GRID_FLAG).collect();
-    if let Some(flag) = positional.iter().find(|a| a.starts_with('-')) {
-        anyhow::bail!("unknown option {flag}");
+    let (flags, positional): (Vec<&str>, Vec<&str>) = args.iter().map(String::as_str).partition(|a| a.starts_with('-'));
+    let command = match positional.first() {
+        Some(&c) if c == EXPORT_COMMAND || c == EXPORT_TRACK_COMMAND => c,
+        _ => "",
+    };
+    for flag in &flags {
+        match COMMAND_FLAGS.iter().find(|(name, _)| name == flag) {
+            None => anyhow::bail!("unknown option {flag}"),
+            Some((_, owner)) if *owner != command => anyhow::bail!("{flag} only applies to {owner}"),
+            Some(_) => {}
+        }
     }
+    let has_flag = |flag: &str| flags.contains(&flag);
 
     match positional.as_slice() {
-        ["export", project] => {
-            Ok(Command::Export { project: project.into(), output: DEFAULT_EXPORT_FILE.into(), with_grid })
+        [c, rest @ ..] if *c == EXPORT_COMMAND => {
+            let (project, output) = project_and_output(EXPORT_COMMAND, rest, DEFAULT_EXPORT_FILE)?;
+            Ok(Command::Export { project, output, with_grid: has_flag(GRID_FLAG) })
         }
-        ["export", project, output] => {
-            Ok(Command::Export { project: project.into(), output: output.into(), with_grid })
+        [c, rest @ ..] if *c == EXPORT_TRACK_COMMAND => {
+            let (project, output) = project_and_output(EXPORT_TRACK_COMMAND, rest, DEFAULT_TRACK_FILE)?;
+            Ok(Command::ExportTrack { project, output, relative_to_car: has_flag(RELATIVE_TO_CAR_FLAG) })
         }
-        ["export"] => anyhow::bail!("export needs a project file"),
-        ["export", ..] => anyhow::bail!("export takes a project file and an optional output file"),
-        _ if with_grid => anyhow::bail!("{GRID_FLAG} only applies to export"),
         [] => Ok(Command::Gui { initial_file: None }),
         [file] => Ok(Command::Gui { initial_file: Some(file.into()) }),
         _ => anyhow::bail!("the GUI takes at most one file"),
     }
+}
+
+/// `<project> [output]` after a subcommand.
+fn project_and_output(command: &str, args: &[&str], default_output: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
+    match args {
+        [project] => Ok((project.into(), default_output.into())),
+        [project, output] => Ok((project.into(), output.into())),
+        [] => anyhow::bail!("{command} needs a project file"),
+        _ => anyhow::bail!("{command} takes a project file and an optional output file"),
+    }
+}
+
+/// Writes the project's track as a simulator map.
+pub fn run_export_track(project_file: &Path, output: &Path, relative_to_car: bool) -> anyhow::Result<()> {
+    let project = Project::load(project_file)?;
+    let imported = TrackLayout::from_map(project.track);
+    for warning in &imported.warnings {
+        eprintln!("Warning (project track): {warning}");
+    }
+    let layout = if relative_to_car { imported.layout.relative_to_car() } else { imported.layout };
+    track::save_map(&layout, output)?;
+    for warning in layout.export_warnings() {
+        eprintln!("Warning: {warning}");
+    }
+    let counts: Vec<String> =
+        ConeKind::ALL.iter().map(|&kind| format!("{} {}", layout.count(kind), kind.label().to_lowercase())).collect();
+    println!("Wrote {} ({} cones)", output.display(), counts.join(", "));
+    Ok(())
 }
 
 /// A tab whose image loaded and whose points produced a valid homography.
@@ -158,7 +206,21 @@ mod tests {
         assert!(parse_args(args(&["export", "p.json", "o.png", "extra"])).is_err());
         assert!(parse_args(args(&["a.jpg", "b.jpg"])).is_err());
         assert!(parse_args(args(&["--grid", "a.jpg"])).is_err());
+        assert!(parse_args(args(&["export", "p.json", "--relative-to-car"])).is_err(), "flag of another command");
+        assert!(parse_args(args(&["export-track", "p.json", "--grid"])).is_err());
         assert!(matches!(parse_args(args(&["export", "p.json", "--help"])), Ok(Command::Help)));
+    }
+
+    #[test]
+    fn parses_export_track() {
+        let Command::ExportTrack { project, output, relative_to_car } =
+            parse_args(args(&["export-track", "--relative-to-car", "p.json"])).unwrap()
+        else {
+            panic!("expected export-track");
+        };
+        assert_eq!(project, Path::new("p.json"));
+        assert_eq!(output, Path::new(DEFAULT_TRACK_FILE));
+        assert!(relative_to_car);
     }
 
     #[test]

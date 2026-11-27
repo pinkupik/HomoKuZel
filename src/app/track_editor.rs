@@ -7,7 +7,7 @@ use egui::{Align2, Color32, FontId, Pos2, RichText, Stroke, Vec2};
 use super::history::History;
 use super::overlay::WorldView;
 use super::{theme, Action};
-use crate::track::{self, Cone, ConeKind, Point, TimingLine, TrackLayout};
+use crate::track::{self, Cone, ConeKind, Point, Pose, TimingLine, TrackLayout};
 
 /// Clicks within this many screen points of a cone or line end hit it.
 const PICK_RADIUS_PX: f32 = 10.0;
@@ -28,6 +28,9 @@ const LINE_LABEL_OFFSET: Vec2 = Vec2::new(6.0, -6.0);
 const LABEL_FONT_SIZE: f32 = 12.0;
 
 const SWATCH_SIZE_PX: f32 = 10.0;
+/// Below this pointer distance from the car (metres) no heading is set.
+const MIN_AIM_DISTANCE_M: f64 = 1e-3;
+const DELETE_KEYS: [egui::Key; 2] = [egui::Key::Delete, egui::Key::Backspace];
 const POSITION_DRAG_SPEED: f64 = 0.05;
 const HEADING_DRAG_SPEED_DEG: f64 = 0.5;
 
@@ -76,7 +79,9 @@ impl TrackTool {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Cone(_) => "Click: place cone · Drag a cone: move it · Right click: delete",
+            Self::Cone(_) => {
+                "Click: place cone (on a cone: change its colour) · Drag: move · Right click / Del: delete"
+            }
             Self::Car => "Press: car position · Drag: heading",
             Self::Line(_) => "Drag from one end to the other (ends snap to cones)",
         }
@@ -97,13 +102,21 @@ impl TrackTool {
 #[derive(Debug, Clone, Copy)]
 enum Gesture {
     /// Keeps the cone's offset from the pointer, so it doesn't jump on grab.
-    MoveCone { index: usize, grab_offset: Point },
+    MoveCone {
+        index: usize,
+        grab_offset: Point,
+    },
     AimCar,
-    DrawLine { which: TimingLine, from: Point },
+    DrawLine {
+        which: TimingLine,
+        from: Point,
+    },
 }
 
 pub struct TrackEditor {
-    pub layout: TrackLayout,
+    /// Private: whole-layout replacement must go through [`Self::set_layout`]
+    /// or [`Self::clear`] so history and gestures stay consistent.
+    layout: TrackLayout,
     history: History<TrackLayout>,
     pub tool: TrackTool,
     gesture: Option<Gesture>,
@@ -124,6 +137,16 @@ impl Default for TrackEditor {
 }
 
 impl TrackEditor {
+    pub fn layout(&self) -> &TrackLayout {
+        &self.layout
+    }
+
+    /// Removes everything placed, as one undoable step.
+    pub fn clear(&mut self) {
+        self.layout = TrackLayout::default();
+        self.gesture = None;
+    }
+
     /// Replaces the layout (load/import), forgetting undo history.
     pub fn set_layout(&mut self, layout: TrackLayout) {
         self.history.reset(layout.clone());
@@ -197,6 +220,16 @@ impl TrackEditor {
             self.gesture = None;
         }
 
+        if let Some(pos) = response.hover_pos() {
+            let delete_pressed = !response.ctx.text_edit_focused()
+                && response.ctx.input(|i| DELETE_KEYS.iter().any(|&key| i.key_pressed(key)));
+            if delete_pressed {
+                if let Some(i) = self.cone_at(view, pos) {
+                    self.remove_cone(i);
+                }
+            }
+        }
+
         let Some(pos) = pointer else { return };
         if response.clicked() {
             self.click(view, pos);
@@ -223,7 +256,7 @@ impl TrackEditor {
                 Gesture::MoveCone { index, grab_offset: [cone[0] - grabbed[0], cone[1] - grabbed[1]] }
             }),
             TrackTool::Car => {
-                self.layout.car.position = world(view, origin);
+                self.place_car(world(view, origin));
                 Some(Gesture::AimCar)
             }
             TrackTool::Line(which) => Some(Gesture::DrawLine { which, from: self.snapped(view, origin) }),
@@ -240,9 +273,11 @@ impl TrackEditor {
             }
             Gesture::AimCar => {
                 let target = world(view, pos);
-                let car = self.layout.car.position;
-                if track::distance(target, car) > 0.0 {
-                    self.layout.car.heading_rad = (target[1] - car[1]).atan2(target[0] - car[0]);
+                if let Some(car) = &mut self.layout.car {
+                    // Aiming needs a direction; ignore the pointer sitting on the car.
+                    if track::distance(target, car.position) > MIN_AIM_DISTANCE_M {
+                        car.heading_rad = (target[1] - car.position[1]).atan2(target[0] - car.position[0]);
+                    }
                 }
             }
             Gesture::DrawLine { which, from } => {
@@ -254,14 +289,23 @@ impl TrackEditor {
         }
     }
 
+    /// A click on empty ground places a cone; a click on an existing cone
+    /// gives it the tool's kind (fixing a mis-coloured cone in place).
     fn click(&mut self, view: &WorldView<'_>, pos: Pos2) {
         match self.tool {
-            TrackTool::Cone(kind) if self.cone_at(view, pos).is_none() => {
-                self.layout.cones.push(Cone { kind, position: world(view, pos) });
-            }
-            TrackTool::Car => self.layout.car.position = world(view, pos),
-            TrackTool::Cone(_) | TrackTool::Line(_) => {}
+            TrackTool::Cone(kind) => match self.cone_at(view, pos) {
+                Some(i) => self.layout.cones[i].kind = kind,
+                None => self.layout.cones.push(Cone { kind, position: world(view, pos) }),
+            },
+            TrackTool::Car => self.place_car(world(view, pos)),
+            TrackTool::Line(_) => {}
         }
+    }
+
+    /// Moves the car, keeping its heading (heading 0 when first placed).
+    fn place_car(&mut self, position: Point) {
+        let heading_rad = self.layout.car.map_or(0.0, |car| car.heading_rad);
+        self.layout.car = Some(Pose { position, heading_rad });
     }
 
     fn draw(&self, ui: &egui::Ui, view: &WorldView<'_>) {
@@ -298,7 +342,9 @@ impl TrackEditor {
             painter.circle(center, radius, cone_color(cone.kind), CONE_OUTLINE);
         }
 
-        draw_car(&painter, screen(self.layout.car.position), self.layout.car.heading_rad);
+        if let Some(car) = self.layout.car {
+            draw_car(&painter, screen(car.position), car.heading_rad);
+        }
     }
 
     /// Side panel: tools, car pose, counts, import/export.
@@ -336,7 +382,7 @@ impl TrackEditor {
                 action = Some(Action::ExportTrack);
             }
         });
-        if !self.layout.is_empty() && ui.button("Clear track").clicked() {
+        if !self.layout.is_empty() && ui.button("Clear track...").clicked() {
             action = Some(Action::ClearTrack);
         }
         action
@@ -344,7 +390,15 @@ impl TrackEditor {
 
     fn car_editor(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Car start").strong());
-        let car = &mut self.layout.car;
+        let Some(car) = &mut self.layout.car else {
+            ui.horizontal(|ui| {
+                ui.weak("Not placed (use the Car start tool)");
+                if ui.small_button("Place at origin").clicked() {
+                    self.layout.car = Some(Pose::default());
+                }
+            });
+            return;
+        };
         egui::Grid::new("car_pose").num_columns(2).show(ui, |ui| {
             ui.label("X (m):");
             ui.add(egui::DragValue::new(&mut car.position[0]).speed(POSITION_DRAG_SPEED));
@@ -362,7 +416,7 @@ impl TrackEditor {
         });
     }
 
-    fn summary(&self, ui: &mut egui::Ui) {
+    fn summary(&mut self, ui: &mut egui::Ui) {
         for kind in ConeKind::ALL {
             ui.horizontal(|ui| {
                 color_swatch(ui, cone_color(kind));
@@ -370,8 +424,13 @@ impl TrackEditor {
             });
         }
         for which in [TimingLine::Start, TimingLine::Finish] {
-            let state = if self.layout.line(which).is_some() { "set" } else { "not set" };
-            ui.label(format!("{} line: {state}", which.label()));
+            ui.horizontal(|ui| {
+                let line = self.layout.line_mut(which);
+                ui.label(format!("{} line: {}", which.label(), if line.is_some() { "set" } else { "not set" }));
+                if line.is_some() && ui.small_button("Clear").clicked() {
+                    *line = None;
+                }
+            });
         }
     }
 }
@@ -438,7 +497,7 @@ mod tests {
     #[test]
     fn export_can_be_relative_to_the_car() {
         let mut editor = TrackEditor::default();
-        editor.layout.car = Pose { position: [10.0, 0.0], heading_rad: 0.0 };
+        editor.layout.car = Some(Pose { position: [10.0, 0.0], heading_rad: 0.0 });
         editor.layout.cones.push(cone(12.0));
         assert_eq!(editor.export_layout().cones[0].position, [12.0, 0.0]);
         editor.export_relative_to_car = true;

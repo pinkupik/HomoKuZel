@@ -11,6 +11,8 @@ use std::path::Path;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
+use crate::geometry::WorldExtent;
+
 /// A 2D point as stored in JSON: `[x, y]` in metres.
 pub type Point = [f64; 2];
 
@@ -74,10 +76,17 @@ impl TimingLine {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrackLayout {
     pub cones: Vec<Cone>,
-    pub car: Pose,
+    /// `None` until the user places the car.
+    pub car: Option<Pose>,
     pub start_line: Option<Line>,
     pub finish_line: Option<Line>,
+    /// Keys of an imported map this app doesn't know, kept so a round trip
+    /// through the editor never loses them.
+    pub extra: JsonFields,
 }
+
+/// Unknown top-level JSON keys, preserved verbatim.
+pub type JsonFields = serde_json::Map<String, serde_json::Value>;
 
 impl TrackLayout {
     pub fn line(&self, which: TimingLine) -> Option<Line> {
@@ -113,9 +122,20 @@ impl TrackLayout {
             .map(|(i, _)| i)
     }
 
+    /// Bounding box of everything placed, if anything is.
+    pub fn bounds(&self) -> Option<WorldExtent> {
+        let cones = self.cones.iter().map(|c| c.position);
+        let car = self.car.iter().map(|c| c.position);
+        let lines = [self.start_line, self.finish_line].into_iter().flatten().flatten();
+        WorldExtent::from_points(cones.chain(car).chain(lines).map(|[x, y]| (x, y)))
+    }
+
     /// Things a simulator might reject or that are probably unfinished.
     pub fn export_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.car.is_none() {
+            warnings.push("car start not placed (exported at the origin, heading 0)".to_string());
+        }
         for kind in [ConeKind::Yellow, ConeKind::Blue] {
             if self.count(kind) == 0 {
                 warnings.push(format!("no {} cones", kind.label().to_lowercase()));
@@ -130,14 +150,17 @@ impl TrackLayout {
     }
 
     /// The same layout expressed in the car's frame: the car ends up at the
-    /// origin facing +X, everything else is moved and rotated with it.
+    /// origin facing +X, everything else is moved and rotated with it. An
+    /// unplaced car is treated as already being at the origin.
     pub fn relative_to_car(&self) -> Self {
-        let to_car = |p: Point| rotate(sub(p, self.car.position), -self.car.heading_rad);
+        let car = self.car.unwrap_or_default();
+        let to_car = |p: Point| rotate(sub(p, car.position), -car.heading_rad);
         Self {
             cones: self.cones.iter().map(|c| Cone { kind: c.kind, position: to_car(c.position) }).collect(),
-            car: Pose::default(),
+            car: self.car.map(|_| Pose::default()),
             start_line: self.start_line.map(|line| line.map(to_car)),
             finish_line: self.finish_line.map(|line| line.map(to_car)),
+            extra: self.extra.clone(),
         }
     }
 }
@@ -161,9 +184,13 @@ fn rotate(p: Point, angle_rad: f64) -> Point {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SimulatorMap {
-    pub car_position: Point,
+    /// Absent only in project files whose car was never placed; exported
+    /// maps always have it (see [`SimulatorMap::for_export`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub car_position: Option<Point>,
     /// Radians, counter-clockwise from +X.
-    pub car_heading: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub car_heading: Option<f64>,
     pub yellow_cones: Vec<Point>,
     pub blue_cones: Vec<Point>,
     pub orange_cones: Vec<Point>,
@@ -171,9 +198,21 @@ pub struct SimulatorMap {
     /// Two points, or empty when not set.
     pub start_line: Vec<Point>,
     pub finish_line: Vec<Point>,
+    #[serde(flatten)]
+    pub extra: JsonFields,
 }
 
 impl SimulatorMap {
+    /// The map as written for the simulator: every field present, an
+    /// unplaced car at the origin.
+    pub fn for_export(layout: &TrackLayout) -> Self {
+        let mut map = Self::from(layout);
+        let default_car = Pose::default();
+        map.car_position.get_or_insert(default_car.position);
+        map.car_heading.get_or_insert(default_car.heading_rad);
+        map
+    }
+
     fn cones_mut(&mut self, kind: ConeKind) -> &mut Vec<Point> {
         match kind {
             ConeKind::Yellow => &mut self.yellow_cones,
@@ -196,8 +235,9 @@ impl SimulatorMap {
 impl From<&TrackLayout> for SimulatorMap {
     fn from(layout: &TrackLayout) -> Self {
         let mut map = Self {
-            car_position: layout.car.position,
-            car_heading: layout.car.heading_rad,
+            car_position: layout.car.map(|c| c.position),
+            car_heading: layout.car.map(|c| c.heading_rad),
+            extra: layout.extra.clone(),
             start_line: layout.start_line.map(Vec::from).unwrap_or_default(),
             finish_line: layout.finish_line.map(Vec::from).unwrap_or_default(),
             ..Self::default()
@@ -241,9 +281,10 @@ impl TrackLayout {
             .collect();
         let layout = Self {
             cones,
-            car: Pose { position: map.car_position, heading_rad: map.car_heading },
+            car: map.car_position.map(|position| Pose { position, heading_rad: map.car_heading.unwrap_or_default() }),
             start_line,
             finish_line,
+            extra: map.extra,
         };
         ImportedLayout { layout, warnings }
     }
@@ -266,7 +307,7 @@ pub fn load_map(path: &Path) -> anyhow::Result<ImportedLayout> {
 
 /// Writes a simulator map file.
 pub fn save_map(layout: &TrackLayout, path: &Path) -> anyhow::Result<()> {
-    let json = serde_json::to_vec_pretty(&SimulatorMap::from(layout))?;
+    let json = serde_json::to_vec_pretty(&SimulatorMap::for_export(layout))?;
     std::fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
 
@@ -306,6 +347,18 @@ mod tests {
         assert_eq!(json, expected, "same keys and values as the simulator file");
     }
 
+    /// Coordinates must survive import/export digit for digit, including
+    /// through `serde_json::Value` (how projects are read). Comparing two
+    /// values parsed the same lossy way would not catch this.
+    #[test]
+    fn coordinates_roundtrip_exactly_through_json_values() {
+        let text = "-18.247887402320302";
+        let via_value: serde_json::Value = serde_json::from_str(&format!("[{text}]")).unwrap();
+        let parsed: Vec<f64> = serde_json::from_value(via_value).unwrap();
+        assert_eq!(parsed[0].to_string(), text);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), format!("[{text}]"));
+    }
+
     #[test]
     fn missing_fields_default_and_bad_lines_are_dropped_with_a_warning() {
         let partial: SimulatorMap = serde_json::from_str(r#"{"blue_cones": [[1, 2]]}"#).unwrap();
@@ -313,9 +366,10 @@ mod tests {
         assert_eq!(layout.cones, vec![Cone { kind: ConeKind::Blue, position: [1.0, 2.0] }]);
         assert_eq!(layout.start_line, None);
 
-        let bad: SimulatorMap =
-            serde_json::from_str(r#"{"start_line": [[0, 0]], "blue_cones": [[1, 2]], "finish_line": [[0, 0], [1, 1]]}"#)
-                .unwrap();
+        let bad: SimulatorMap = serde_json::from_str(
+            r#"{"start_line": [[0, 0]], "blue_cones": [[1, 2]], "finish_line": [[0, 0], [1, 1]]}"#,
+        )
+        .unwrap();
         let imported = TrackLayout::from_map(bad);
         assert_eq!(imported.layout.start_line, None, "malformed line dropped");
         assert_eq!(imported.layout.count(ConeKind::Blue), 1, "everything valid is kept");
@@ -324,11 +378,34 @@ mod tests {
     }
 
     #[test]
-    fn unset_lines_export_as_empty_arrays_with_warnings() {
+    fn unset_parts_export_with_defaults_and_warnings() {
         let layout = TrackLayout::default();
-        let map = SimulatorMap::from(&layout);
+        let map = SimulatorMap::for_export(&layout);
         assert!(map.start_line.is_empty() && map.finish_line.is_empty());
-        assert_eq!(layout.export_warnings().len(), 4);
+        assert_eq!((map.car_position, map.car_heading), (Some([0.0, 0.0]), Some(0.0)), "simulator needs a car");
+        assert_eq!(layout.export_warnings().len(), 5, "{:?}", layout.export_warnings());
+        // Project storage keeps "not placed" as absence.
+        let stored = serde_json::to_value(SimulatorMap::from(&layout)).unwrap();
+        assert!(stored.get("car_position").is_none());
+        assert_eq!(TrackLayout::from_map(serde_json::from_value(stored).unwrap()).layout.car, None);
+    }
+
+    #[test]
+    fn unknown_keys_survive_a_round_trip() {
+        let map: SimulatorMap = serde_json::from_str(r#"{"blue_cones": [], "track_name": "FSG", "laps": 3}"#).unwrap();
+        let layout = TrackLayout::from_map(map).layout;
+        let json = serde_json::to_value(SimulatorMap::for_export(&layout)).unwrap();
+        assert_eq!(json["track_name"], "FSG");
+        assert_eq!(json["laps"], 3);
+    }
+
+    #[test]
+    fn bounds_cover_everything_placed() {
+        let mut layout = TrackLayout::from_map(sample()).layout;
+        let b = layout.bounds().unwrap();
+        assert!(b.x_min < -22.0 && b.x_max > 72.0 && b.y_min < -31.0 && b.y_max > 53.0, "{b:?}");
+        layout = TrackLayout::default();
+        assert!(layout.bounds().is_none());
     }
 
     #[test]
@@ -338,12 +415,13 @@ mod tests {
                 Cone { kind: ConeKind::Blue, position: [10.0, 21.0] }, // 1 m left of the car
                 Cone { kind: ConeKind::Yellow, position: [10.0, 22.0] }, // 2 m ahead
             ],
-            car: Pose { position: [11.0, 20.0], heading_rad: std::f64::consts::FRAC_PI_2 },
+            car: Some(Pose { position: [11.0, 20.0], heading_rad: std::f64::consts::FRAC_PI_2 }),
             start_line: Some([[11.0, 25.0], [12.0, 25.0]]),
             finish_line: None,
+            extra: JsonFields::new(),
         };
         let local = layout.relative_to_car();
-        assert_eq!(local.car, Pose::default());
+        assert_eq!(local.car, Some(Pose::default()));
         // Facing +Y in the map, so "ahead" is +Y and "left" is -X there.
         assert!(close(local.cones[1].position, [2.0, 1.0]), "{:?}", local.cones[1].position);
         assert!(close(local.cones[0].position, [1.0, 1.0]), "{:?}", local.cones[0].position);

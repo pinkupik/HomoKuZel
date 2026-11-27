@@ -6,12 +6,15 @@
 //! field unfocused), so a whole marker drag or a typed number is undone at
 //! once, and no kind of edit can be forgotten.
 
+use std::collections::VecDeque;
+
 /// Oldest steps are dropped beyond this many.
 const MAX_UNDO_STEPS: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct History<T> {
-    undo: Vec<T>,
+    /// Oldest first, so the oldest step can be dropped cheaply.
+    undo: VecDeque<T>,
     redo: Vec<T>,
     /// The state at the end of the last completed gesture.
     committed: T,
@@ -19,7 +22,7 @@ pub struct History<T> {
 
 impl<T: Clone + PartialEq> History<T> {
     pub fn new(initial: T) -> Self {
-        Self { undo: Vec::new(), redo: Vec::new(), committed: initial }
+        Self { undo: VecDeque::new(), redo: Vec::new(), committed: initial }
     }
 
     /// Records `current` as a new step if it changed and no edit is in progress.
@@ -28,9 +31,9 @@ impl<T: Clone + PartialEq> History<T> {
             return;
         }
         let previous = std::mem::replace(&mut self.committed, current.clone());
-        self.undo.push(previous);
+        self.undo.push_back(previous);
         if self.undo.len() > MAX_UNDO_STEPS {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
         self.redo.clear();
     }
@@ -40,7 +43,7 @@ impl<T: Clone + PartialEq> History<T> {
     /// reverts exactly what the user sees.
     pub fn undo(&mut self, current: &T) -> Option<T> {
         self.observe(current, false);
-        let previous = self.undo.pop()?;
+        let previous = self.undo.pop_back()?;
         self.redo.push(std::mem::replace(&mut self.committed, previous.clone()));
         Some(previous)
     }
@@ -48,7 +51,7 @@ impl<T: Clone + PartialEq> History<T> {
     pub fn redo(&mut self, current: &T) -> Option<T> {
         self.observe(current, false);
         let next = self.redo.pop()?;
-        self.undo.push(std::mem::replace(&mut self.committed, next.clone()));
+        self.undo.push_back(std::mem::replace(&mut self.committed, next.clone()));
         Some(next)
     }
 
