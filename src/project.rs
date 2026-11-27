@@ -28,35 +28,41 @@ impl PointRecord {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Manual alignment of one layer in the merged map: a similarity transform
+/// (scale and rotation about `pivot`, then offset) from layer-local to global
+/// world metres. Missing fields take their [`Default`] values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LayerAdjustment {
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
     pub offset_x: f64,
-    #[serde(default)]
     pub offset_y: f64,
-    #[serde(default)]
     pub rotation_deg: f64,
-    #[serde(default = "default_scale")]
     pub scale: f64,
-    #[serde(default = "default_opacity")]
     pub opacity: f32,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_scale() -> f64 {
-    1.0
-}
-fn default_opacity() -> f32 {
-    1.0
+    /// Layer-local world point (metres) that rotation and scale act about.
+    /// Pinned once the layer is first calibrated, so later edits to its
+    /// points or the range limit never move an already aligned layer.
+    /// `None` (older projects, uncalibrated tabs) means "centre of the
+    /// layer's ground extent", the behaviour before the pivot was stored.
+    pub pivot: Option<[f64; 2]>,
 }
 
 impl Default for LayerAdjustment {
     fn default() -> Self {
-        Self { enabled: true, offset_x: 0.0, offset_y: 0.0, rotation_deg: 0.0, scale: 1.0, opacity: 1.0 }
+        Self { enabled: true, offset_x: 0.0, offset_y: 0.0, rotation_deg: 0.0, scale: 1.0, opacity: 1.0, pivot: None }
+    }
+}
+
+impl LayerAdjustment {
+    pub fn pivot_or(&self, fallback: (f64, f64)) -> (f64, f64) {
+        self.pivot.map_or(fallback, |[x, y]| (x, y))
+    }
+
+    /// Back to no offset, rotation or scaling and full opacity, keeping the
+    /// layer's enabled state and its pivot.
+    pub fn reset_alignment(&mut self) {
+        *self = Self { enabled: self.enabled, pivot: self.pivot, ..Self::default() };
     }
 }
 

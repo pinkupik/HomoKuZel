@@ -157,7 +157,7 @@ fn adjustment_editor(ui: &mut egui::Ui, adj: &mut LayerAdjustment) -> bool {
         .on_hover_text("Reset translation, rotation, scale and opacity for this layer")
         .clicked()
     {
-        *adj = LayerAdjustment { enabled: adj.enabled, ..LayerAdjustment::default() };
+        adj.reset_alignment();
         changed = true;
     }
     changed

@@ -70,7 +70,7 @@ All transforms are `nalgebra::Matrix3<f64>`, applied with `geometry::transform_p
 
 1. **Image pixel `(u, v)`**: source photo at full resolution, origin at the top-left, v pointing down. Stored as `PointRecord.pixel_u/v`. **Corner convention everywhere:** pixel k spans [k, k+1) and its centre is k + 0.5. Clicks, extents and `bilinear_sample` all use it (the sampler subtracts 0.5 internally). Canvas pixels follow the same rule (`cx + 0.5` is a centre).
 2. **Layer-local world `(X, Y)` metres**: defined by the typed reference coordinates. `+Y` is "up". `Calibration.img_to_world` maps 1 → 2 and `Calibration.world_to_img` maps 2 → 1. Both are `ForwardProjection`s, which return `None` for points behind the camera or beyond the horizon. Use them, not raw matrices, for anything that could leave the reference area.
-3. **Global world metres**: the merged-map frame. `warp::layer_adjustment_matrix(image_extent, adj)` maps local → global (scale and rotation about the extent centre, then offset). The default adjustment is the identity.
+3. **Global world metres**: the merged-map frame. `warp::layer_adjustment_matrix(pivot, adj)` maps local → global (scale and rotation about the pivot, then offset). The default adjustment is the identity. The pivot is stored in `LayerAdjustment.pivot` and pinned at the tab's first calibration, so editing points or the range never moves an aligned layer. `None` falls back to the extent centre (older projects, CLI on unpinned projects).
 4. **Canvas pixel**: `CanvasTransform { extent (margin included), pixels_per_meter, width, height }`, with `world_to_canvas` and `canvas_to_world_matrix`. **Y is flipped.** `CanvasTransform::fit` lowers the ppm when the canvas would exceed the cap (`PREVIEW_MAX_CANVAS_DIM` = 3000, `EXPORT_MAX_CANVAS_DIM` = 8000). Always use the returned transform, never the requested ppm.
 
 Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas → layer-local world (`adjustment⁻¹ · canvas_to_world`). It skips the pixel if that point lies outside the layer's range-limited `image_extent`, or if it is behind the camera (`world_to_img.apply`). Otherwise it takes a bilinear sample and composites with "over" in tab order. The range is therefore enforced per layer, even where the margin or other layers extend the canvas. It is parallel over rows (rayon `par_chunks_mut`).
@@ -99,7 +99,7 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
       "name": "DJI_0042.JPG",
       "image_path": "photos/DJI_0042.JPG",
       "points": [ { "label": "P1", "pixel_u": 1520.3, "pixel_v": 880.1, "world_x": 0.0, "world_y": 0.0 } ],
-      "adjustment": { "enabled": true, "offset_x": 0.0, "offset_y": 0.0, "rotation_deg": 0.0, "scale": 1.0, "opacity": 1.0 }
+      "adjustment": { "enabled": true, "offset_x": 0.0, "offset_y": 0.0, "rotation_deg": 0.0, "scale": 1.0, "opacity": 1.0, "pivot": [12.5, 4.0] }
     }
   ],
   "pixels_per_meter": 25.0,

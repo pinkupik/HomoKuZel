@@ -243,6 +243,15 @@ impl ImageTab {
         warp::render_map(&[layer], &settings.params(max_canvas_dim))
     }
 
+    /// Fixes the alignment pivot at the current extent centre the first time
+    /// the tab calibrates, so later changes to the extent can't move it.
+    fn pin_pivot(&mut self, calibration: &Calibration) {
+        if self.adjustment.pivot.is_none() {
+            let (x, y) = calibration.image_extent.center();
+            self.adjustment.pivot = Some([x, y]);
+        }
+    }
+
     /// Outcome of the last recalibration.
     pub fn status(&self) -> &Status {
         &self.status
@@ -264,7 +273,10 @@ impl ImageTab {
             return Status::info(NO_IMAGE_HINT);
         };
         match calibration::calibrate(&self.points, image.pixels.dimensions(), settings.max_range_m) {
-            Ok(calibration) => self.calibration = Some(calibration),
+            Ok(calibration) => {
+                self.pin_pivot(&calibration);
+                self.calibration = Some(calibration);
+            }
             Err(e @ CalibrationError::NotEnoughPoints { .. }) => return Status::warning(e.to_string()),
             Err(e) => return Status::error(e.to_string()),
         }
@@ -361,6 +373,39 @@ mod tests {
         // Saving must not drop the reference to the photo that is missing.
         let saved = tab.to_record(Path::new("project.json"));
         assert_eq!(saved.image_path.as_deref(), Some(Path::new("does/not/exist.jpg")));
+    }
+
+    /// Editing points changes the ground extent; an aligned layer must not
+    /// move because of it.
+    #[test]
+    fn alignment_pivot_survives_point_edits() {
+        let dir = std::env::temp_dir().join(format!("homokuzel_pivot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        RgbaImage::new(200, 100).save(dir.join("photo.png")).unwrap();
+        let at = |u: f64, v: f64| PointRecord {
+            label: String::new(),
+            pixel_u: u,
+            pixel_v: v,
+            world_x: u / 10.0,
+            world_y: -v / 10.0,
+        };
+        let record = ImageTabRecord {
+            name: "photo.png".into(),
+            image_path: Some(PathBuf::from("photo.png")),
+            points: vec![at(10.0, 10.0), at(60.0, 10.0), at(60.0, 60.0), at(10.0, 60.0)],
+            adjustment: LayerAdjustment { rotation_deg: 5.0, ..LayerAdjustment::default() },
+        };
+        let ctx = egui::Context::default();
+        let settings = RenderSettings { max_range_m: 2.0, ..RenderSettings::default() };
+        let (mut tab, _) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        tab.recompute(&ctx, &settings);
+        let pinned = tab.adjustment.pivot.expect("pivot pinned on first calibration");
+
+        tab.add_point((190.0, 90.0), (19.0, -9.0)); // grows the range-limited extent
+        tab.recompute(&ctx, &settings);
+        assert_ne!(tab.calibration.as_ref().unwrap().image_extent.center(), (pinned[0], pinned[1]));
+        assert_eq!(tab.adjustment.pivot, Some(pinned));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

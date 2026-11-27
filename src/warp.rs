@@ -46,15 +46,22 @@ pub struct MapLayer<'a> {
     pub adjustment: LayerAdjustment,
 }
 
+impl MapLayer<'_> {
+    /// The stored pivot, or the extent centre for layers without one.
+    pub fn pivot(&self) -> (f64, f64) {
+        self.adjustment.pivot_or(self.calibration.image_extent.center())
+    }
+}
+
 pub struct RenderedMap {
     pub image: RgbaImage,
     pub canvas: CanvasTransform,
 }
 
 /// Similarity transform (layer-local world -> global world) for a layer's
-/// manual alignment: scale and rotate about the centre of `extent`, then offset.
-pub fn layer_adjustment_matrix(extent: &WorldExtent, adj: &LayerAdjustment) -> Matrix3<f64> {
-    let (xc, yc) = extent.center();
+/// manual alignment: scale and rotate about `pivot`, then offset.
+pub fn layer_adjustment_matrix(pivot: (f64, f64), adj: &LayerAdjustment) -> Matrix3<f64> {
+    let (xc, yc) = pivot;
     let (sin_t, cos_t) = adj.rotation_deg.to_radians().sin_cos();
     let s = adj.scale.max(MIN_LAYER_SCALE);
 
@@ -100,7 +107,7 @@ pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Rend
     let active: Vec<_> = layers.iter().filter(|l| l.adjustment.enabled).collect();
 
     let adjustments: Vec<Matrix3<f64>> =
-        active.iter().map(|l| layer_adjustment_matrix(&l.calibration.image_extent, &l.adjustment)).collect();
+        active.iter().map(|l| layer_adjustment_matrix(l.pivot(), &l.adjustment)).collect();
 
     let content_extent = active
         .iter()
@@ -303,7 +310,7 @@ mod tests {
 
     #[test]
     fn layer_adjustment_identity() {
-        let m = layer_adjustment_matrix(&extent(), &LayerAdjustment::default());
+        let m = layer_adjustment_matrix(extent().center(), &LayerAdjustment::default());
         assert!((m - Matrix3::identity()).norm() < EPS);
         assert_eq!(extent().transformed(&m), extent());
     }
@@ -311,7 +318,7 @@ mod tests {
     #[test]
     fn layer_adjustment_translation() {
         let adj = LayerAdjustment { offset_x: 5.0, offset_y: -3.0, ..LayerAdjustment::default() };
-        let moved = extent().transformed(&layer_adjustment_matrix(&extent(), &adj));
+        let moved = extent().transformed(&layer_adjustment_matrix(extent().center(), &adj));
         let expected = WorldExtent { x_min: 5.0, x_max: 15.0, y_min: -3.0, y_max: 17.0 };
         for (a, b) in moved.corners().iter().zip(expected.corners()) {
             assert!((a.0 - b.0).abs() < EPS && (a.1 - b.1).abs() < EPS);
@@ -321,7 +328,7 @@ mod tests {
     #[test]
     fn layer_adjustment_rotates_about_extent_center() {
         let adj = LayerAdjustment { rotation_deg: 90.0, ..LayerAdjustment::default() };
-        let m = layer_adjustment_matrix(&extent(), &adj);
+        let m = layer_adjustment_matrix(extent().center(), &adj);
         let center = extent().center();
         let rotated_center = transform_point(&m, center);
         assert!((rotated_center.0 - center.0).abs() < EPS && (rotated_center.1 - center.1).abs() < EPS);
