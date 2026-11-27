@@ -45,6 +45,7 @@ Pure logic (no egui; unit-tested):
 | `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
 | `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it, `track`), legacy migration, `resolve_image_path` / `portable_image_path` |
+| `align.rs` | Automatic layer alignment: `prepare` renders each layer onto a shared grid (`GrayImage` + mask), `register_pair` (coarse NCC shift search, then Gauss–Newton on normalized intensities, coarse to fine), `solve_corrections` (one linear least-squares solve for all layers, anchor fixed), `align` |
 | `track.rs` | `TrackLayout` (cones by `ConeKind`, car `Pose`, start/finish `Line`s), `SimulatorMap` = the simulator JSON field for field (also how projects store the track), `relative_to_car`, `export_warnings`, `load_map`/`save_map`. Fixture: `tests/fixtures/sample_map.json` |
 
 GUI (`src/app/`):
@@ -52,6 +53,7 @@ GUI (`src/app/`):
 | File | Role |
 |---|---|
 | `mod.rs` | `HomoKuzelApp`, `ActiveTab`, `Action`. Tab management, `perform`, undo dispatch, `recompute_dirty`, the frame layout, `App::save` |
+| `auto_align.rs` | Runs `align::align` on a worker thread (input prepared on the UI thread), polls the result, applies it as one undoable step; results are discarded if alignments changed meanwhile |
 | `session.rs` | Protecting work: `project_snapshot`, `is_modified`, `confirmation_for`, `request`, close interception, window title |
 | `confirm.rs` | The "discard work?" modal |
 | `history.rs` | Generic snapshot undo/redo (`History<T>`) |
@@ -130,6 +132,14 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 - EXIF orientation is ignored, consistently in the GUI and the CLI, so pixel coordinates refer to the raw stored orientation.
 - `image` 0.25 decodes JPEGs very slightly differently from 0.24 (≤ 3/255 per channel). Outputs from older versions won't be byte-identical.
 - Oblique photos that see to the horizon render out to `max_range_m` (default 100 m). That is correct, but the area far from the reference points is mostly stretched pixels. Lower the range to trim it.
+
+## Automatic alignment
+
+- "Auto-align layers" (Merge → Align layers) registers every overlapping pair of enabled, calibrated layers and solves for consistent corrections. The **selected layer stays fixed** (the anchor).
+- Corrections are similarities in global world metres, composed after the current alignment and decomposed back into offset/rotation/scale about the pinned pivot (`warp::corrected_adjustment`). Identity corrections (the anchor) are skipped.
+- Assumes the calibrations are roughly right: the coarse search covers ±`SEARCH_RADIUS_M` (4 m). Pairs below `MIN_CORRELATION` or `MIN_OVERLAP_PX` are rejected and named in the status, as are layers that end up unconnected to the anchor.
+- `warp::map_canvas` / `render_on` render single layers onto a shared canvas; `render_map` is built from them.
+- Tests: synthetic registration with rotation/scale/relighting, exact global solve, and an end-to-end case (photo misplaced by 1.2 m / 1.5° comes back within 5 cm / 0.1°).
 
 ## Track editor and simulator map
 

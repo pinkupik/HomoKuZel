@@ -65,6 +65,10 @@ cargo build --release
 - Shortcuts: Ctrl+O open image, Ctrl+T add image tab, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+L load project, Ctrl+E export, Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo
 - Unsaved changes are marked with `*` in the title. Loading, quitting, closing a tab with points, clearing points and replacing a calibrated photo all ask before discarding work
 
+### Automatic alignment
+
+In **Merged Map → Align layers**, **Auto-align layers** matches the overlapping photos by their image content and adjusts each layer's offset, rotation and scale so they line up; the selected layer stays fixed. It runs in the background, tolerates exposure differences between photos, corrects misalignments of up to a few metres, and is undoable with Ctrl+Z. Pairs that don't match reliably (too little overlap or texture) are named in the status line.
+
 ### Track editor
 
 In **Merged Map → Edit track** you place the track on the merged map:

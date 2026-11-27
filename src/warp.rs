@@ -57,6 +57,11 @@ impl MapLayer<'_> {
     pub fn pivot(&self) -> (f64, f64) {
         self.adjustment.pivot_or(self.calibration.image_extent.center())
     }
+
+    /// Layer-local world -> global world.
+    pub fn adjustment_matrix(&self) -> Matrix3<f64> {
+        layer_adjustment_matrix(self.pivot(), &self.adjustment)
+    }
 }
 
 pub struct RenderedMap {
@@ -90,6 +95,29 @@ pub fn empty_map(extent: WorldExtent, params: &RenderParams) -> RenderedMap {
     RenderedMap { image: RgbaImage::new(canvas.width, canvas.height), canvas }
 }
 
+/// The alignment that applies `correction` (global world metres) after
+/// `adjustment`, expressed again as offset/rotation/scale about the same
+/// pivot. Both are similarities, so the composition is one too.
+pub fn corrected_adjustment(
+    pivot: (f64, f64),
+    adjustment: &LayerAdjustment,
+    correction: &Matrix3<f64>,
+) -> LayerAdjustment {
+    let m = correction * layer_adjustment_matrix(pivot, adjustment);
+    let (a, b) = (m[(0, 0)], m[(1, 0)]);
+    // m(p) = pivot + offset + s·R·(p - pivot), so m(pivot) = pivot + offset.
+    let (px, py) = pivot;
+    let (mx, my) = transform_point(&m, pivot);
+    LayerAdjustment {
+        offset_x: mx - px,
+        offset_y: my - py,
+        rotation_deg: b.atan2(a).to_degrees(),
+        scale: a.hypot(b),
+        pivot: Some([px, py]),
+        ..adjustment.clone()
+    }
+}
+
 /// Precomputed per-layer sampling state for the render loop.
 struct LayerSampler<'a> {
     src: &'a RgbaImage,
@@ -117,28 +145,31 @@ impl LayerSampler<'_> {
 /// Renders all enabled layers onto one canvas covering their adjusted extents
 /// plus `params.margin_m`. Returns `None` when no layer is enabled.
 pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<RenderedMap> {
-    let active: Vec<_> = layers.iter().filter(|l| l.adjustment.enabled).collect();
+    let canvas = map_canvas(layers, params)?;
+    Some(RenderedMap { image: render_on(&canvas, layers), canvas })
+}
 
-    let adjustments: Vec<Matrix3<f64>> =
-        active.iter().map(|l| layer_adjustment_matrix(l.pivot(), &l.adjustment)).collect();
-
-    let content_extent = active
+/// The canvas [`render_map`] would use: the enabled layers' adjusted
+/// extents plus the margin. `None` when no layer is enabled.
+pub fn map_canvas(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<CanvasTransform> {
+    let content_extent = layers
         .iter()
-        .zip(&adjustments)
-        .map(|(l, m)| l.calibration.image_extent.transformed(m))
+        .filter(|l| l.adjustment.enabled)
+        .map(|l| l.calibration.image_extent.transformed(&l.adjustment_matrix()))
         .reduce(|a, b| a.union(&b))?;
+    Some(CanvasTransform::fit(content_extent.expanded(params.margin_m), params.pixels_per_meter, params.max_canvas_dim))
+}
 
-    let canvas =
-        CanvasTransform::fit(content_extent.expanded(params.margin_m), params.pixels_per_meter, params.max_canvas_dim);
+/// Renders the enabled layers onto a given canvas (which need not cover
+/// them all), e.g. several layers separately onto one shared grid.
+pub fn render_on(canvas: &CanvasTransform, layers: &[MapLayer<'_>]) -> RgbaImage {
     let canvas_to_world = canvas.canvas_to_world_matrix();
-
-    let samplers: Vec<LayerSampler> = active
+    let samplers: Vec<LayerSampler> = layers
         .iter()
-        .zip(&adjustments)
-        .filter(|(l, _)| l.adjustment.opacity > 0.0)
-        .map(|(l, adjustment)| {
+        .filter(|l| l.adjustment.enabled && l.adjustment.opacity > 0.0)
+        .map(|l| {
             let world_to_local =
-                adjustment.try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
+                l.adjustment_matrix().try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
             LayerSampler {
                 src: l.src,
                 canvas_to_local: world_to_local * canvas_to_world,
@@ -158,8 +189,7 @@ pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Rend
             *pixel = composite_pixel(&samplers, canvas_px).0;
         }
     });
-
-    Some(RenderedMap { image, canvas })
+    image
 }
 
 /// Blends every layer's sample at one canvas pixel, back to front.
@@ -336,6 +366,29 @@ mod tests {
         for (a, b) in moved.corners().iter().zip(expected.corners()) {
             assert!((a.0 - b.0).abs() < EPS && (a.1 - b.1).abs() < EPS);
         }
+    }
+
+    #[test]
+    fn corrected_adjustment_composes_exactly() {
+        let pivot = (12.0, -3.0);
+        let adjustment = LayerAdjustment {
+            offset_x: 1.0,
+            offset_y: 2.0,
+            rotation_deg: 3.0,
+            scale: 1.05,
+            ..LayerAdjustment::default()
+        };
+        let (sin, cos) = 0.4f64.sin_cos();
+        #[rustfmt::skip]
+        let correction = Matrix3::new(
+            0.98 * cos, -0.98 * sin, 4.0,
+            0.98 * sin, 0.98 * cos, -1.5,
+            0.0, 0.0, 1.0,
+        );
+        let corrected = corrected_adjustment(pivot, &adjustment, &correction);
+        let expected = correction * layer_adjustment_matrix(pivot, &adjustment);
+        assert!((layer_adjustment_matrix(pivot, &corrected) - expected).norm() < 1e-9);
+        assert_eq!(corrected.pivot, Some([12.0, -3.0]));
     }
 
     #[test]

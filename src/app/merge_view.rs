@@ -9,6 +9,7 @@ use super::status::Status;
 use super::theme;
 use super::viewport::ImageViewport;
 use super::viewport::ViewFrame;
+use super::Action;
 use super::RenderSettings;
 use crate::calibration::MIN_POINTS;
 use crate::geometry::WorldExtent;
@@ -146,6 +147,28 @@ pub fn mode_selector(ui: &mut egui::Ui, mode: &mut MergeMode) {
     ui.separator();
 }
 
+/// "Auto-align layers" (or a progress note while it runs).
+pub fn auto_align_button(ui: &mut egui::Ui, running: bool) -> Option<Action> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if running {
+            ui.spinner();
+            ui.label("Aligning layers…");
+        } else if ui
+            .button("Auto-align layers")
+            .on_hover_text(
+                "Match overlapping photos by their image content and adjust offset, rotation and scale so they \
+                 line up. The selected layer stays fixed. Undo with Ctrl+Z.",
+            )
+            .clicked()
+        {
+            action = Some(Action::AutoAlign);
+        }
+    });
+    ui.separator();
+    action
+}
+
 /// Side panel: layer list and alignment of the selected layer. Returns
 /// whether anything affecting the composite changed.
 pub fn layer_controls(ui: &mut egui::Ui, tabs: &mut [ImageTab], selected: &mut usize) -> bool {
@@ -154,7 +177,7 @@ pub fn layer_controls(ui: &mut egui::Ui, tabs: &mut [ImageTab], selected: &mut u
 
     let mut changed = layer_list(ui, tabs, selected);
 
-    ui.add_space(8.0);
+    ui.add_space(theme::DIALOG_SPACING);
     ui.separator();
     ui.add_space(4.0);
 

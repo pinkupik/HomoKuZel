@@ -7,6 +7,7 @@
 //! map) is recomputed once at the end of the frame.
 
 pub mod assets;
+mod auto_align;
 mod confirm;
 mod dialogs;
 mod file_ops;
@@ -75,6 +76,7 @@ pub enum Action {
     ImportTrack,
     ExportTrack,
     ClearTrack,
+    AutoAlign,
     Undo,
     Redo,
     Quit,
@@ -92,6 +94,7 @@ pub struct HomoKuzelApp {
     /// Undo for layer alignment; one entry per tab, so it is reset whenever
     /// the set of tabs changes.
     alignment_history: History<Vec<LayerAdjustment>>,
+    pending_alignment: Option<auto_align::PendingAlignment>,
     project_path: Option<PathBuf>,
     status: Status,
     /// The project as last saved or loaded; "modified" is a difference from it.
@@ -124,6 +127,7 @@ impl HomoKuzelApp {
             merged: MergedMap::default(),
             track: TrackEditor::default(),
             alignment_history: History::new(Vec::new()),
+            pending_alignment: None,
             project_path: None,
             status: Status::info("Load an image or project to begin."),
             saved_project: Project::default(),
@@ -225,6 +229,7 @@ impl HomoKuzelApp {
             Action::ImportTrack => self.import_track_dialog(),
             Action::ExportTrack => self.export_track_dialog(),
             Action::ClearTrack => self.track.clear(),
+            Action::AutoAlign => self.start_auto_align(),
             Action::Undo => self.undo_redo(UndoDirection::Undo),
             Action::Redo => self.undo_redo(UndoDirection::Redo),
             Action::Quit => self.quit(ctx),
@@ -326,10 +331,11 @@ impl HomoKuzelApp {
                 merge_view::mode_selector(ui, &mut self.merged.mode);
                 match self.merged.mode {
                     MergeMode::Align => {
+                        let action = merge_view::auto_align_button(ui, self.auto_align_running());
                         if merge_view::layer_controls(ui, &mut self.tabs, &mut self.merged.selected_layer) {
                             self.merged.dirty = true;
                         }
-                        None
+                        action
                     }
                     MergeMode::Track => self.track.panel(ui),
                 }
@@ -370,6 +376,7 @@ impl eframe::App for HomoKuzelApp {
             self.request(&ctx, action);
         }
         self.confirmation_ui(&ctx);
+        self.poll_auto_align(&ctx);
 
         self.observe_edits(&ctx);
         if let Some(status) = self.recompute_dirty(&ctx) {
