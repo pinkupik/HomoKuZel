@@ -45,6 +45,7 @@ Pure logic (no egui; unit-tested):
 | `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
 | `georef.rs` | Georeference sidecars for exported PNGs (`.pgw` world file + `.georef.json`), `save_georeferenced_png` (used by GUI and CLI), `resolution_note` (warns when the size cap lowered px/m) |
+| `photo.rs` | `photo::load` (decode + apply EXIF orientation; GUI and CLI) and `upright_points` (converts `PixelFrame::Stored` points of old projects) |
 | `console.rs` | Windows: attach to the parent console for CLI runs (release builds use the GUI subsystem) |
 | `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it, `track`), legacy migration, `resolve_image_path` / `portable_image_path` |
 | `align.rs` | Automatic layer alignment: `prepare` renders each layer onto a shared grid (`GrayImage` + mask), `register_pair` (coarse NCC shift search, then Gauss–Newton on normalized intensities, coarse to fine), `solve_corrections` (one linear least-squares solve for all layers, anchor fixed), `solve_consistent` (drops false matches), `align` |
@@ -78,7 +79,7 @@ GUI (`src/app/`):
 
 All transforms are `nalgebra::Matrix3<f64>`, applied with `geometry::transform_point`, which does the homogeneous divide.
 
-1. **Image pixel `(u, v)`**: source photo at full resolution, origin at the top-left, v pointing down. Stored as `PointRecord.pixel_u/v`. **Corner convention everywhere:** pixel k spans [k, k+1) and its centre is k + 0.5. Clicks, extents and `bilinear_sample` all use it (the sampler subtracts 0.5 internally). Canvas pixels follow the same rule (`cx + 0.5` is a centre).
+1. **Image pixel `(u, v)`**: source photo at full resolution, **upright** (EXIF orientation applied by `photo::load`), origin at the top-left, v pointing down. Stored as `PointRecord.pixel_u/v`. **Corner convention everywhere:** pixel k spans [k, k+1) and its centre is k + 0.5. Clicks, extents and `bilinear_sample` all use it (the sampler subtracts 0.5 internally). Canvas pixels follow the same rule (`cx + 0.5` is a centre).
 2. **Layer-local world `(X, Y)` metres**: defined by the typed reference coordinates. `+Y` is "up". `Calibration.img_to_world` maps 1 → 2 and `Calibration.world_to_img` maps 2 → 1. Both are `ForwardProjection`s, which return `None` for points behind the camera or beyond the horizon. Use them, not raw matrices, for anything that could leave the reference area.
 3. **Global world metres**: the merged-map frame. `warp::layer_adjustment_matrix(pivot, adj)` maps local → global (scale and rotation about the pivot, then offset). The default adjustment is the identity. The pivot is stored in `LayerAdjustment.pivot` and pinned (`ImageTab::pin_pivot_if_aligned`) once the layer is both calibrated and aligned (non-identity), so editing points or the range never moves an aligned layer. It is deliberately *not* pinned for unaligned layers: that would change the project as a side effect of calibrating, which undo can't revert. Replacing a tab's photo resets its alignment. `None` falls back to the extent centre.
 4. **Canvas pixel**: `CanvasTransform { extent (margin included), pixels_per_meter, width, height }`, with `world_to_canvas` and `canvas_to_world_matrix`. **Y is flipped.** `CanvasTransform::fit` lowers the ppm when the canvas would exceed the cap (`PREVIEW_MAX_CANVAS_DIM` = 3000, `EXPORT_MAX_CANVAS_DIM` = 8000). Always use the returned transform, never the requested ppm.
@@ -125,13 +126,13 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 
 - Every field has a serde default (an empty tab `name` gets a generated name). **New fields must have one too**, so old projects still load.
 - A tab keeps its `image_path` even if the photo failed to load, so re-saving never drops the reference.
+- `pixel_frame` per tab: `"upright"` (new tabs) or `"stored"` (missing = projects from before EXIF support, whose points are in the raw stored pixel order). On load, stored-frame points of a photo that needs rotating are converted to upright, so the session shows as modified; if the photo is missing or unrotated the tab stays `"stored"` unchanged. The CLI converts the same way, in memory.
 - Top-level `image_path`/`points` are the legacy single-image format, migrated into `tabs[0]` on load.
 - On save, an image inside the project folder is stored with a relative path. On load, a relative path is resolved against the project directory first, then the CWD.
 
 ## Known limitations
 
 - No RANSAC. Outlier hints are the per-point error colours (green < 5 cm, yellow < 20 cm, red otherwise) and the "RMS w/o" column. That column needs 6+ points, and the value far *below* the others marks the bad point. A raw leave-one-out error is deliberately **not** used: it inflates at high-leverage corner points and blames the wrong point (a test covers this).
-- EXIF orientation is ignored, consistently in the GUI and the CLI, so pixel coordinates refer to the raw stored orientation.
 - `image` 0.25 decodes JPEGs very slightly differently from 0.24 (≤ 3/255 per channel). Outputs from older versions won't be byte-identical.
 - Oblique photos that see to the horizon render out to `max_range_m` (default 100 m). That is correct, but the area far from the reference points is mostly stretched pixels. Lower the range to trim it.
 
@@ -168,5 +169,5 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 ## Roadmap
 
 - Done: Phase 2 (horizon-aware calibration, range limit, overlay, outlier hint, shortcuts, preferences); Batch B (pinned pivot, visible-only rendering with draft quality, unsaved-changes guard, undo); track editor with simulator JSON import/export.
-- Ideas: EXIF orientation, caching `is_modified` instead of snapshotting every frame, feature-based (scale/rotation-invariant) matching for photos whose calibration is badly off.
+- Ideas: caching `is_modified` instead of snapshotting every frame, feature-based (scale/rotation-invariant) matching for photos whose calibration is badly off.
 - Windows-only code can be type-checked locally with `cargo check --target x86_64-pc-windows-gnu`.

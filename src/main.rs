@@ -8,6 +8,7 @@ mod console;
 mod geometry;
 mod georef;
 mod homography;
+mod photo;
 mod project;
 mod track;
 mod warp;

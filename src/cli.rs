@@ -7,6 +7,7 @@ use image::RgbaImage;
 
 use crate::calibration::{self, Calibration};
 use crate::georef;
+use crate::photo;
 use crate::project::{self, ImageTabRecord, Project};
 use crate::track::{self, ConeKind, TrackLayout};
 use crate::warp::{self, MapLayer, RenderParams};
@@ -169,8 +170,11 @@ fn calibrate_tab<'a>(
 ) -> anyhow::Result<CalibratedTab<'a>> {
     let stored_path = record.image_path.as_deref().context("tab has no image")?;
     let path = project::resolve_image_path(project_file, stored_path);
-    let image = image::open(&path).with_context(|| format!("opening {}", path.display()))?.into_rgba8();
-    let calibration = calibration::calibrate(&record.points, image.dimensions(), max_range_m)?;
+    let photo::Photo { pixels: image, orientation } =
+        photo::load(&path).with_context(|| format!("opening {}", path.display()))?;
+    let upright = photo::upright_points(&record.points, record.pixel_frame, orientation, image.dimensions());
+    let points = upright.as_deref().unwrap_or(&record.points);
+    let calibration = calibration::calibrate(points, image.dimensions(), max_range_m)?;
     Ok(CalibratedTab { record, image, calibration })
 }
 

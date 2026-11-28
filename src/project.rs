@@ -88,6 +88,21 @@ pub struct ImageTabRecord {
     pub points: Vec<PointRecord>,
     #[serde(default)]
     pub adjustment: LayerAdjustment,
+    /// Which pixel grid `points` refer to. Missing means `Stored`: projects
+    /// written before EXIF orientation was applied.
+    #[serde(default)]
+    pub pixel_frame: PixelFrame,
+}
+
+/// The pixel grid a tab's `pixel_u`/`pixel_v` are measured in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PixelFrame {
+    /// The order the pixels are stored in the file, ignoring EXIF orientation.
+    #[default]
+    Stored,
+    /// The photo as shown: EXIF orientation applied (see `photo::load`).
+    Upright,
 }
 
 /// Render settings shared by every tab, the merged map and exports.
@@ -166,6 +181,7 @@ impl Project {
                     image_path: Some(img_path),
                     points,
                     adjustment: LayerAdjustment::default(),
+                    pixel_frame: PixelFrame::Stored,
                 });
             }
         }
@@ -270,6 +286,7 @@ mod tests {
                 image_path: Some(PathBuf::from("a.jpg")),
                 points: vec![],
                 adjustment: LayerAdjustment { rotation_deg: 120.0, ..LayerAdjustment::default() },
+                pixel_frame: PixelFrame::Upright,
             }],
             settings: RenderSettings { pixels_per_meter: 12.0, margin_m: 1.5, max_range_m: 3000.0 },
             track: serde_json::from_str(include_str!("../tests/fixtures/sample_map.json")).unwrap(),

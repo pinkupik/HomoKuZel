@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use egui::TextureHandle;
+use image::metadata::Orientation;
 use image::RgbaImage;
 
 use super::assets;
@@ -14,7 +15,8 @@ use super::units::format_cm;
 use super::viewport::ImageViewport;
 use super::RenderSettings;
 use crate::calibration::{self, Calibration, CalibrationError};
-use crate::project::{self, ImageTabRecord, LayerAdjustment, PointRecord};
+use crate::photo;
+use crate::project::{self, ImageTabRecord, LayerAdjustment, PixelFrame, PointRecord};
 use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
 
 const POINT_LABEL_PREFIX: &str = "P";
@@ -64,6 +66,9 @@ pub struct ImageTab {
     pub image_path: Option<PathBuf>,
     pub image: Option<LoadedImage>,
     pub points: Vec<PointRecord>,
+    /// The pixel grid `points` are in. `Stored` only survives for tabs
+    /// restored from old projects whose photo needs no rotation or is missing.
+    pixel_frame: PixelFrame,
     pub pending: Option<PendingPoint>,
     pub dragging: Option<MarkerDrag>,
     pub photo_view: ImageViewport,
@@ -88,6 +93,7 @@ impl ImageTab {
             image_path: None,
             image: None,
             points: Vec::new(),
+            pixel_frame: PixelFrame::Upright,
             pending: None,
             dragging: None,
             photo_view: ImageViewport::default(),
@@ -116,15 +122,22 @@ impl ImageTab {
             tab.name = record.name;
         }
         tab.points = record.points;
-        tab.point_history.reset(tab.points.clone());
+        tab.pixel_frame = record.pixel_frame;
         tab.adjustment = record.adjustment;
         tab.dirty = true;
 
         let load_error = record.image_path.and_then(|stored| {
             let path = project::resolve_image_path(project_file, &stored);
             tab.image_path = Some(path.clone());
-            tab.attach_image(ctx, &path).err()
+            match tab.attach_image(ctx, &path) {
+                Ok(orientation) => {
+                    tab.bring_points_upright(orientation);
+                    None
+                }
+                Err(e) => Some(e),
+            }
         });
+        tab.point_history.reset(tab.points.clone());
         (tab, load_error)
     }
 
@@ -134,6 +147,7 @@ impl ImageTab {
             image_path: self.image_path.as_deref().map(|path| project::portable_image_path(project_file, path)),
             points: self.points.clone(),
             adjustment: self.adjustment.clone(),
+            pixel_frame: self.pixel_frame,
         }
     }
 
@@ -143,6 +157,7 @@ impl ImageTab {
         self.attach_image(ctx, path)?;
         self.name = file_name_or(path, &self.name);
         self.points.clear();
+        self.pixel_frame = PixelFrame::Upright;
         self.point_history.reset(Vec::new());
         self.pending = None;
         self.dragging = None;
@@ -156,14 +171,27 @@ impl ImageTab {
         Ok(())
     }
 
-    /// Loads pixels and texture only; leaves points and settings untouched.
+    /// Loads pixels (upright) and texture only; leaves points and settings
+    /// untouched and returns the EXIF orientation that was applied.
     /// On failure the tab keeps whatever image (and path) it had.
-    fn attach_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<()> {
-        let pixels = image::open(path)?.into_rgba8();
+    fn attach_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<Orientation> {
+        let photo::Photo { pixels, orientation } = photo::load(path)?;
         let texture = assets::upload_rgba(ctx, format!("src_image_{}", self.id), &pixels);
         self.image = Some(LoadedImage { pixels, texture });
         self.image_path = Some(path.to_path_buf());
-        Ok(())
+        Ok(orientation)
+    }
+
+    /// Converts points saved in the stored pixel order (older projects) to the
+    /// upright photo the tab now shows. Saving then writes the converted points.
+    fn bring_points_upright(&mut self, orientation: Orientation) {
+        let Some(image) = &self.image else { return };
+        if let Some(points) =
+            photo::upright_points(&self.points, self.pixel_frame, orientation, image.pixels.dimensions())
+        {
+            self.points = points;
+            self.pixel_frame = PixelFrame::Upright;
+        }
     }
 
     pub fn has_image(&self) -> bool {
@@ -407,6 +435,7 @@ mod tests {
             image_path: Some(PathBuf::from("does/not/exist.jpg")),
             points: vec![point("P1"), point("P2")],
             adjustment: LayerAdjustment::default(),
+            pixel_frame: PixelFrame::Stored,
         };
         let (tab, error) = ImageTab::from_record(&ctx, 1, record, Path::new("project.json"));
         assert!(error.is_some());
@@ -436,6 +465,7 @@ mod tests {
             image_path: Some(PathBuf::from("photo.png")),
             points: vec![at(10.0, 10.0), at(60.0, 10.0), at(60.0, 60.0), at(10.0, 60.0)],
             adjustment: LayerAdjustment { rotation_deg: 5.0, ..LayerAdjustment::default() },
+            pixel_frame: PixelFrame::Stored,
         };
         let ctx = egui::Context::default();
         let settings = RenderSettings { max_range_m: 2.0, ..RenderSettings::default() };
@@ -481,6 +511,7 @@ mod tests {
             image_path: Some(PathBuf::from("photo.png")),
             points: vec![at(10.0, 10.0), at(60.0, 10.0), at(60.0, 60.0), at(10.0, 60.0)],
             adjustment: LayerAdjustment::default(),
+            pixel_frame: PixelFrame::Stored,
         };
         let ctx = egui::Context::default();
         let (mut tab, _) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
@@ -497,6 +528,29 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Old projects stored points in the photo's stored pixel order; they must
+    /// follow the photo when it is now shown upright.
+    #[test]
+    fn restoring_an_old_tab_with_a_rotated_photo_converts_its_points() {
+        let dir = std::env::temp_dir().join(format!("homokuzel_tab_exif_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rotated.jpg"), crate::photo::tests::jpeg_rotated_90(16, 8)).unwrap();
+        let record = ImageTabRecord {
+            name: "rotated.jpg".into(),
+            image_path: Some(PathBuf::from("rotated.jpg")),
+            points: vec![PointRecord { pixel_u: 2.0, pixel_v: 1.0, ..point("P1") }],
+            adjustment: LayerAdjustment::default(),
+            pixel_frame: PixelFrame::Stored,
+        };
+        let ctx = egui::Context::default();
+        let (mut tab, error) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!((tab.points[0].pixel_u, tab.points[0].pixel_v), (7.0, 2.0));
+        assert_eq!(tab.to_record(&dir.join("project.json")).pixel_frame, PixelFrame::Upright);
+        assert!(!tab.undo_points(), "the conversion is the starting state, not an undoable edit");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn restoring_a_tab_with_an_image_keeps_its_points() {
         let dir = std::env::temp_dir().join(format!("homokuzel_tab_{}", std::process::id()));
@@ -510,6 +564,7 @@ mod tests {
             image_path: Some(PathBuf::from("photo.png")),
             points: vec![point("P1"), point("P2"), point("P3")],
             adjustment: LayerAdjustment::default(),
+            pixel_frame: PixelFrame::Stored,
         };
         let (tab, error) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
         assert!(error.is_none(), "{error:?}");
