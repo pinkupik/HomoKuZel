@@ -14,6 +14,8 @@ use crate::geometry::{transform_point, WorldExtent};
 use crate::project::LayerAdjustment;
 use crate::warp::{self, MapLayer};
 
+const PERCENT: f64 = 100.0;
+
 /// An alignment computing on a worker thread.
 pub struct PendingAlignment {
     receiver: Receiver<AlignReport>,
@@ -78,7 +80,8 @@ impl HomoKuzelApp {
         }
         let anchor = tab_indices.iter().position(|&i| i == self.merged.selected_layer).unwrap_or(0);
         let Some(input) = align::prepare(&layers, anchor, self.settings.pixels_per_meter) else {
-            self.status = Status::warning("Auto-align found nothing to compare: the layers don't overlap the map.");
+            // Only without enabled layers, which were filtered for above.
+            self.status = Status::warning("Auto-align found no enabled layers to compare.");
             return;
         };
 
@@ -180,15 +183,17 @@ impl fmt::Display for LayerMove {
     }
 }
 
-const PERCENT: f64 = 100.0;
-
 /// Why a pair wasn't used, for the status line.
 fn rejection_reason(outcome: PairOutcome) -> Option<String> {
     match outcome {
-        PairOutcome::Matched { .. } => None,
-        PairOutcome::Rejected(Rejection::NoTexture) => Some("too little texture to match".to_string()),
-        PairOutcome::Rejected(Rejection::Implausible) => Some("implausible fit".to_string()),
-        PairOutcome::Weak { correlation } => Some(format!("weak match {correlation:.2}")),
+        PairOutcome::Used { .. } => None,
+        PairOutcome::Rejected(Rejection::NoTexture) => Some("too little texture or overlap to match".to_string()),
+        PairOutcome::Rejected(Rejection::Implausible) => {
+            Some("best fit needs too large a shift, rotation or scale".to_string())
+        }
+        PairOutcome::Weak { correlation } => {
+            Some(format!("weak match {correlation:.2} (needs {:.2})", align::MIN_CORRELATION))
+        }
         PairOutcome::Inconsistent { .. } => Some("disagrees with the other pairs".to_string()),
     }
 }
@@ -200,8 +205,14 @@ fn alignment_summary<'a>(
     moves: &[(usize, LayerMove)],
     name: impl Fn(usize) -> &'a str,
 ) -> Status {
-    let matched: Vec<f64> =
-        report.pairs.iter().filter(|p| p.outcome.is_matched()).filter_map(|p| p.outcome.correlation()).collect();
+    let matched: Vec<f64> = report
+        .pairs
+        .iter()
+        .filter_map(|p| match p.outcome {
+            PairOutcome::Used { correlation } => Some(correlation),
+            _ => None,
+        })
+        .collect();
     let weakest = matched.iter().copied().reduce(f64::min).map_or(String::new(), |c| format!(", weakest {c:.2}"));
     let pairs = format!("{}/{} overlapping pairs matched{weakest}", matched.len(), report.pairs.len());
     let anchor = name(report.anchor);
@@ -272,7 +283,7 @@ mod tests {
         let shift = Matrix3::new(1.0, 0.0, SHIFT_M, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
         AlignReport {
             corrections: vec![Some(Matrix3::identity()), Some(shift)],
-            pairs: vec![PairReport { reference: 0, moving: 1, outcome: PairOutcome::Matched { correlation: 0.9 } }],
+            pairs: vec![PairReport { reference: 0, moving: 1, outcome: PairOutcome::Used { correlation: 0.9 } }],
             anchor: 0,
         }
     }
@@ -322,7 +333,9 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("homokuzel_auto_align_{}.json", std::process::id()));
         std::fs::write(&path, r#"{ "tabs": [ { "name": "a" }, { "name": "b" } ] }"#).unwrap();
-        app.load_project(&ctx, &path).unwrap();
+        let loaded = app.load_project(&ctx, &path);
+        std::fs::remove_file(&path).unwrap();
+        loaded.unwrap();
         assert!(!app.auto_align_running());
     }
 
@@ -337,7 +350,7 @@ mod tests {
     fn summary_names_the_anchor_and_how_far_each_layer_moved() {
         let moved = LayerMove { shift_m: 0.42, rotation_deg: 1.3, scale: 1.004 };
         let report = report(
-            &[(0, 1, PairOutcome::Matched { correlation: 0.82 })],
+            &[(0, 1, PairOutcome::Used { correlation: 0.82 })],
             vec![Some(Matrix3::identity()), Some(Matrix3::identity())],
         );
         let status = alignment_summary(&report, &[(1, moved)], |k| NAMES[k]);
@@ -350,10 +363,30 @@ mod tests {
     }
 
     #[test]
+    fn layer_move_measures_shift_rotation_and_scale_at_the_pivot() {
+        let pivot = (10.0, 5.0);
+        let before = LayerAdjustment { offset_x: 2.0, ..LayerAdjustment::default() };
+        // Placed pivot is (12, 5); rotate 2° and scale 1.01 about it, then shift 0.3 m along Y.
+        let (sin, cos) = 2.0_f64.to_radians().sin_cos();
+        let (a, b) = (1.01 * cos, 1.01 * sin);
+        let (px, py) = (12.0, 5.0);
+        #[rustfmt::skip]
+        let correction = Matrix3::new(
+            a, -b, px - (a * px - b * py),
+            b, a, py - (b * px + a * py) + 0.3,
+            0.0, 0.0, 1.0,
+        );
+        let moved = LayerMove::new(pivot, &before, &correction);
+        assert!((moved.shift_m - 0.3).abs() < 1e-9, "{moved:?}");
+        assert!((moved.rotation_deg - 2.0).abs() < 1e-9, "{moved:?}");
+        assert!((moved.scale - 1.01).abs() < 1e-9, "{moved:?}");
+    }
+
+    #[test]
     fn summary_says_why_pairs_were_not_used() {
         let report = report(
             &[
-                (0, 1, PairOutcome::Matched { correlation: 0.9 }),
+                (0, 1, PairOutcome::Used { correlation: 0.9 }),
                 (0, 2, PairOutcome::Weak { correlation: 0.21 }),
                 (1, 2, PairOutcome::Rejected(Rejection::Implausible)),
             ],
@@ -363,7 +396,11 @@ mod tests {
         assert_eq!(status.kind, StatusKind::Warning);
         assert!(status.text.starts_with("Auto-align moved nothing; \"A\" stays fixed"), "{}", status.text);
         assert!(!status.text.contains("Ctrl+Z"), "nothing to undo");
-        for part in ["A ↔ C: weak match 0.21", "B ↔ C: implausible fit", "left alone: C"] {
+        for part in [
+            "A ↔ C: weak match 0.21 (needs 0.35)",
+            "B ↔ C: best fit needs too large a shift, rotation or scale",
+            "left alone: C",
+        ] {
             assert!(status.text.contains(part), "missing {part:?} in {}", status.text);
         }
     }

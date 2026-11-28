@@ -4,8 +4,9 @@
 //!    grayscale image with a validity mask ([`GrayImage`]).
 //! 2. Each overlapping pair is registered with a similarity transform,
 //!    coarse to fine on an image pyramid: a brute-force shift search by
-//!    normalized cross-correlation at the coarsest level, then Gauss-Newton
-//!    refinement of all four parameters at every level on intensities
+//!    normalized cross-correlation at the coarsest level the overlap allows,
+//!    then Levenberg-Marquardt refinement of all four parameters at every
+//!    finer level on intensities
 //!    normalized over the overlap, which makes the match insensitive to
 //!    exposure differences between photos (the idea behind ECC).
 //! 3. The pairwise results are made globally consistent by one linear
@@ -29,7 +30,7 @@ const COARSEST_MIN_DIM: usize = 64;
 /// Shifts up to this far are found by the coarse search.
 const SEARCH_RADIUS_M: f64 = 4.0;
 /// Pairs correlating worse than this after refinement are not trusted.
-const MIN_CORRELATION: f64 = 0.35;
+pub const MIN_CORRELATION: f64 = 0.35;
 /// Pairs overlapping in fewer finest-level pixels than this are skipped:
 /// too small a patch to trust a match on.
 const MIN_OVERLAP_PX: usize = 2_000;
@@ -45,8 +46,8 @@ const _: () = assert!(MIN_OVERLAP_PX >= MIN_LEVEL_OVERLAP_PX, "the finest level 
 /// In the coarse search, a shift only competes if it has at least this
 /// fraction of the best-supported shift's samples: a sliver of overlap at
 /// the edge of the search can correlate highly by chance. Low enough that
-/// an overlap strip that is only a quarter as wide after the true shift is
-/// still found.
+/// the true shift still competes when it leaves only about a quarter of the
+/// best-supported shift's overlap.
 const MIN_COARSE_SUPPORT: f64 = 0.25;
 const MAX_ITERATIONS: usize = 30;
 /// Stop iterating once the update moves the warp by less than this (pixels).
@@ -219,15 +220,25 @@ impl GrayImage {
         self.valid.iter().zip(&other.valid).filter(|(a, b)| **a && **b).count()
     }
 
+    /// Bounding box (pixel centres) of the valid pixels.
+    fn valid_bounds(&self) -> Option<PixelBox> {
+        self.bounds_where(|i| self.valid[i])
+    }
+
     /// Bounding box (pixel centres) of the pixels valid in both images.
     fn overlap_bounds(&self, other: &Self) -> Option<PixelBox> {
         debug_assert_eq!((self.width, self.height), (other.width, other.height));
-        let both = |i: usize| self.valid[i] && other.valid[i];
+        self.bounds_where(|i| self.valid[i] && other.valid[i])
+    }
+
+    /// Bounding box (pixel centres) of the pixels whose index satisfies
+    /// `include`.
+    fn bounds_where(&self, include: impl Fn(usize) -> bool) -> Option<PixelBox> {
         let mut bounds: Option<PixelBox> = None;
         for y in 0..self.height {
             let row = self.index(0, y)..self.index(0, y) + self.width;
-            let Some(first) = row.clone().position(both) else { continue };
-            let last = row.clone().rposition(both).expect("the row has a valid pixel");
+            let Some(first) = row.clone().position(&include) else { continue };
+            let last = row.clone().rposition(&include).expect("the row has an included pixel");
             let (y, first, last) = (y as f64 + 0.5, first as f64 + 0.5, last as f64 + 0.5);
             bounds = Some(match bounds {
                 None => PixelBox { min: (first, y), max: (last, y) },
@@ -248,6 +259,23 @@ struct PixelBox {
 impl PixelBox {
     fn center(&self) -> (f64, f64) {
         ((self.min.0 + self.max.0) / 2.0, (self.min.1 + self.max.1) / 2.0)
+    }
+
+    fn intersection(&self, other: &Self) -> Option<Self> {
+        let min = (self.min.0.max(other.min.0), self.min.1.max(other.min.1));
+        let max = (self.max.0.min(other.max.0), self.max.1.min(other.max.1));
+        (min.0 <= max.0 && min.1 <= max.1).then_some(Self { min, max })
+    }
+
+    /// Bounding box of this box mapped through `m`.
+    fn mapped(&self, m: &Matrix3<f64>) -> Self {
+        let corners = [self.min, (self.max.0, self.min.1), self.max, (self.min.0, self.max.1)];
+        let mapped = corners.map(|p| transform_point(m, p));
+        let fold = |pick: fn(&(f64, f64)) -> f64, f: fn(f64, f64) -> f64| mapped.iter().map(pick).reduce(f).unwrap();
+        Self {
+            min: (fold(|p| p.0, f64::min), fold(|p| p.1, f64::min)),
+            max: (fold(|p| p.0, f64::max), fold(|p| p.1, f64::max)),
+        }
     }
 
     fn to_world(self, canvas: &CanvasTransform) -> Option<WorldExtent> {
@@ -278,31 +306,58 @@ fn sample_stride(overlap_px: usize) -> usize {
     ((overlap_px as f64 / TARGET_SAMPLES as f64).sqrt().ceil() as usize).max(1)
 }
 
-/// Sample positions on a regular sub-grid of the reference's valid pixels.
-fn sample_positions(reference: &GrayImage, stride: usize) -> impl Iterator<Item = (f64, f64)> + '_ {
-    (0..reference.height).step_by(stride).flat_map(move |y| {
-        (0..reference.width)
-            .step_by(stride)
+/// Indices `k` (multiples of `stride`, so the grid doesn't depend on the
+/// range) whose pixel centre `k + 0.5` lies in `[min_center, max_center]`.
+fn grid_indices(min_center: f64, max_center: f64, stride: usize) -> impl Iterator<Item = usize> + Clone {
+    let first = ((min_center - 0.5).ceil().max(0.0) as usize).div_ceil(stride) * stride;
+    let end = ((max_center - 0.5).floor() + 1.0).max(0.0) as usize;
+    (first..end.max(first)).step_by(stride)
+}
+
+/// Sample positions on a regular sub-grid of the reference's valid pixels
+/// inside `region`.
+fn sample_positions(reference: &GrayImage, stride: usize, region: PixelBox) -> impl Iterator<Item = (f64, f64)> + '_ {
+    let columns = grid_indices(region.min.0, region.max.0, stride);
+    grid_indices(region.min.1, region.max.1, stride).flat_map(move |y| {
+        columns
+            .clone()
             .filter(move |&x| reference.valid[reference.index(x, y)])
             .map(move |x| (x as f64 + 0.5, y as f64 + 0.5))
     })
 }
 
-/// One level of one pair: the two images and the sampling stride for their
-/// overlap.
+/// One level of one pair: the two images, the sampling stride for their
+/// overlap, and the bounds of each image's valid pixels.
 struct LevelPair<'a> {
     reference: &'a GrayImage,
     moving: &'a GrayImage,
     stride: usize,
+    reference_bounds: Option<PixelBox>,
+    moving_bounds: Option<PixelBox>,
 }
 
 impl<'a> LevelPair<'a> {
     fn new(reference: &'a GrayImage, moving: &'a GrayImage) -> Self {
-        Self { reference, moving, stride: sample_stride(reference.overlap_with(moving)) }
+        Self {
+            reference,
+            moving,
+            stride: sample_stride(reference.overlap_with(moving)),
+            reference_bounds: reference.valid_bounds(),
+            moving_bounds: moving.valid_bounds(),
+        }
+    }
+
+    /// Where samples can exist under `warp`: reference pixels that `warp`
+    /// maps into the moving image's valid bounds. Walking only this keeps
+    /// the cost proportional to the overlap, not to the layers' size.
+    fn sampling_region(&self, warp: &Similarity) -> Option<PixelBox> {
+        let to_reference = warp.to_matrix().try_inverse()?;
+        self.moving_bounds?.mapped(&to_reference).intersection(&self.reference_bounds?)
     }
 
     fn samples(&self, warp: &Similarity, with_gradient: bool) -> Vec<Sample> {
-        sample_positions(self.reference, self.stride)
+        let Some(region) = self.sampling_region(warp) else { return Vec::new() };
+        sample_positions(self.reference, self.stride, region)
             .filter_map(|position| {
                 let r = self.reference.sample(position.0, position.1)?;
                 let (x, y) = warp.apply(position);
@@ -586,11 +641,14 @@ pub fn solve_corrections(layers: usize, anchor: usize, constraints: &[PairConstr
     }
     let svd = a.svd(true, true);
     let tolerance = svd.singular_values.max() * SINGULAR_VALUE_TOLERANCE;
-    let Ok(solution) = svd.solve(&rhs, tolerance) else { return results };
+    // Fails only without U and V, or for a negative tolerance (a NaN one,
+    // from non-finite input, passes and yields non-finite results).
+    let solution = svd.solve(&rhs, tolerance).expect("U and V computed, tolerance not negative");
     for layer in 0..layers {
         if let Some(col) = column[layer] {
             let s = Similarity { a: solution[col], b: solution[col + 1], tx: solution[col + 2], ty: solution[col + 3] };
-            results[layer] = Some(s.to_matrix());
+            // A non-finite correction would wreck the layer: leave it alone.
+            results[layer] = Some(s.to_matrix()).filter(|m| m.iter().all(|v| v.is_finite()));
         }
     }
     results
@@ -713,8 +771,8 @@ pub struct AlignInput {
 /// What became of an overlapping pair of layers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PairOutcome {
-    /// Used for the alignment.
-    Matched {
+    /// Matched and used for the alignment.
+    Used {
         correlation: f64,
     },
     Rejected(Rejection),
@@ -729,17 +787,9 @@ pub enum PairOutcome {
 }
 
 impl PairOutcome {
-    pub fn is_matched(&self) -> bool {
-        matches!(self, Self::Matched { .. })
-    }
-
-    pub fn correlation(&self) -> Option<f64> {
-        match *self {
-            Self::Matched { correlation } | Self::Weak { correlation } | Self::Inconsistent { correlation } => {
-                Some(correlation)
-            }
-            Self::Rejected(_) => None,
-        }
+    /// Whether the pair went into the alignment.
+    pub fn is_used(&self) -> bool {
+        matches!(self, Self::Used { .. })
     }
 }
 
@@ -776,40 +826,54 @@ pub fn align(input: &AlignInput) -> AlignReport {
         .map(|&(i, j)| (i, j, register_pair(&pyramids[i], &pyramids[j], search_radius_px)))
         .collect();
 
-    let canvas_to_world = input.canvas.canvas_to_world_matrix();
-    let world_to_canvas = canvas_to_world.try_inverse().expect("canvas transform is invertible");
-    let mut constraints = Vec::new();
     let mut pairs = Vec::new();
+    let mut constraints = Vec::new();
     for (i, j, fit) in fits {
-        let outcome = match fit {
-            Err(rejection) => PairOutcome::Rejected(rejection),
-            Ok(fit) if fit.correlation < MIN_CORRELATION => PairOutcome::Weak { correlation: fit.correlation },
-            Ok(fit) => PairOutcome::Matched { correlation: fit.correlation },
-        };
+        let outcome = pair_outcome(&fit);
         pairs.push(PairReport { reference: i, moving: j, outcome });
-        let (Ok(fit), true) = (fit, outcome.is_matched()) else { continue };
-        let overlap = input.layers[i].overlap_bounds(&input.layers[j]).and_then(|b| b.to_world(&input.canvas));
-        let Some(overlap) = overlap else { continue };
-        // Content of j at warp(x) belongs at x: move j by warp⁻¹, in world units.
-        let Some(inverse) = fit.warp.to_matrix().try_inverse() else { continue };
-        constraints.push(PairConstraint {
-            reference: i,
-            moving: j,
-            correction: canvas_to_world * inverse * world_to_canvas,
-            points: overlap.corners().to_vec(),
-            weight: fit.correlation,
-        });
+        if let (Ok(fit), true) = (fit, outcome.is_used()) {
+            constraints.extend(pair_constraint(input, i, j, &fit));
+        }
     }
     let max_residual_m = MAX_CONSTRAINT_RESIDUAL_PX / pixels_per_meter;
     let (corrections, dropped) = solve_consistent(n, input.anchor, constraints, max_residual_m);
-    for pair in &mut pairs {
-        if let (PairOutcome::Matched { correlation }, true) =
-            (pair.outcome, dropped.iter().any(|c| (c.reference, c.moving) == (pair.reference, pair.moving)))
-        {
+    mark_inconsistent(&mut pairs, &dropped);
+    AlignReport { corrections, pairs, anchor: input.anchor }
+}
+
+fn pair_outcome(fit: &Result<PairFit, Rejection>) -> PairOutcome {
+    match *fit {
+        Err(rejection) => PairOutcome::Rejected(rejection),
+        Ok(fit) if fit.correlation < MIN_CORRELATION => PairOutcome::Weak { correlation: fit.correlation },
+        Ok(fit) => PairOutcome::Used { correlation: fit.correlation },
+    }
+}
+
+/// The world-space relation a registered pair `(i, j)` measured, enforced
+/// at the corners of their overlap.
+fn pair_constraint(input: &AlignInput, i: usize, j: usize, fit: &PairFit) -> Option<PairConstraint> {
+    let overlap = input.layers[i].overlap_bounds(&input.layers[j])?.to_world(&input.canvas)?;
+    let canvas_to_world = input.canvas.canvas_to_world_matrix();
+    let world_to_canvas = canvas_to_world.try_inverse().expect("canvas transform is invertible");
+    // Content of j at warp(x) belongs at x: move j by warp⁻¹, in world units.
+    let inverse = fit.warp.to_matrix().try_inverse()?;
+    Some(PairConstraint {
+        reference: i,
+        moving: j,
+        correction: canvas_to_world * inverse * world_to_canvas,
+        points: overlap.corners().to_vec(),
+        weight: fit.correlation,
+    })
+}
+
+/// Marks the used pairs whose constraints [`solve_consistent`] dropped.
+fn mark_inconsistent(pairs: &mut [PairReport], dropped: &[PairConstraint]) {
+    for pair in pairs {
+        let PairOutcome::Used { correlation } = pair.outcome else { continue };
+        if dropped.iter().any(|c| (c.reference, c.moving) == (pair.reference, pair.moving)) {
             pair.outcome = PairOutcome::Inconsistent { correlation };
         }
     }
-    AlignReport { corrections, pairs, anchor: input.anchor }
 }
 
 #[cfg(test)]
@@ -935,7 +999,7 @@ mod tests {
 
         let input = prepare(&layers, 0, PX_PER_M).unwrap();
         let report = align(&input);
-        assert!(report.pairs.iter().all(|p| p.outcome.is_matched()), "{:?}", report.pairs);
+        assert!(report.pairs.iter().all(|p| p.outcome.is_used()), "{:?}", report.pairs);
         let fixed = warp::corrected_adjustment(layers[1].pivot(), &wrong, &report.corrections[1].unwrap());
         let residual = warp::layer_adjustment_matrix(layers[1].pivot(), &fixed);
         // Back to (almost) the identity: within 5 cm and 0.1°.
@@ -1065,6 +1129,35 @@ mod tests {
         // pair absorbs most of it, as a false match typically would.
         let truth = [Similarity::IDENTITY, rotation_scale(1.0, 1.0, 1.0, 0.0), rotation_scale(-1.0, 1.0, 0.0, 1.0)];
         assert_false_match_dropped(&truth, &[(0, 1), (1, 2), (0, 2)], 0.4);
+    }
+
+    #[test]
+    fn grid_indices_cover_the_centres_in_range_on_a_fixed_grid() {
+        let collect = |min, max, stride| grid_indices(min, max, stride).collect::<Vec<_>>();
+        assert_eq!(collect(0.5, 4.5, 1), [0, 1, 2, 3, 4]);
+        assert_eq!(collect(1.2, 9.9, 3), [3, 6, 9], "multiples of the stride, whatever the range");
+        assert_eq!(collect(-5.0, 1.5, 2), [0]);
+        assert!(collect(3.6, 3.9, 1).is_empty(), "no centre in range");
+        assert!(collect(-9.0, -2.0, 1).is_empty());
+    }
+
+    #[test]
+    fn region_limited_sampling_finds_every_sample_a_full_scan_finds() {
+        let reference = image(&Similarity::IDENTITY, |x, y| x < 260.0 && y > 30.0, 1.0, 0.0);
+        let moving = image(&Similarity::IDENTITY, |x, y| x > 140.0 && (x - y).abs() < 150.0, 1.0, 0.0);
+        let level = LevelPair::new(&reference, &moving);
+        let everywhere = PixelBox { min: (0.0, 0.0), max: (SIZE as f64, SIZE as f64) };
+        for warp in [Similarity::translation(-7.0, 12.0), rotation_scale(4.0, 1.03, 9.0, -20.0)] {
+            let full: Vec<(f64, f64)> = sample_positions(&reference, level.stride, everywhere)
+                .filter(|&p| {
+                    let (x, y) = warp.apply(p);
+                    reference.sample(p.0, p.1).is_some() && moving.sample(x, y).is_some()
+                })
+                .collect();
+            let limited: Vec<(f64, f64)> = level.samples(&warp, false).iter().map(|s| s.position).collect();
+            assert!(!full.is_empty());
+            assert!(limited == full, "{warp:?}: {} limited vs {} full samples", limited.len(), full.len());
+        }
     }
 
     #[test]

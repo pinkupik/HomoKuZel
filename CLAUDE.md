@@ -47,7 +47,7 @@ Pure logic (no egui; unit-tested):
 | `georef.rs` | Georeference sidecars for exported PNGs (`.pgw` world file + `.georef.json`), `save_georeferenced_png` (used by GUI and CLI), `resolution_note` (warns when the size cap lowered px/m) |
 | `console.rs` | Windows: attach to the parent console for CLI runs (release builds use the GUI subsystem) |
 | `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it, `track`), legacy migration, `resolve_image_path` / `portable_image_path` |
-| `align.rs` | Automatic layer alignment: `prepare` renders each layer onto a shared grid (`GrayImage` + mask), `register_pair` (coarse NCC shift search, then Gauss–Newton on normalized intensities, coarse to fine), `solve_corrections` (one linear least-squares solve for all layers, anchor fixed), `align` |
+| `align.rs` | Automatic layer alignment: `prepare` renders each layer onto a shared grid (`GrayImage` + mask), `register_pair` (coarse NCC shift search, then Gauss–Newton on normalized intensities, coarse to fine), `solve_corrections` (one linear least-squares solve for all layers, anchor fixed), `solve_consistent` (drops false matches), `align` |
 | `track.rs` | `TrackLayout` (cones by `ConeKind`, car `Pose`, start/finish `Line`s), `SimulatorMap` = the simulator JSON field for field (also how projects store the track), `relative_to_car`, `export_warnings`, `load_map`/`save_map`. Fixture: `tests/fixtures/sample_map.json` |
 
 GUI (`src/app/`):
@@ -140,9 +140,9 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 - "Auto-align layers" (Merge → Align layers) registers every overlapping pair of enabled, calibrated layers and solves for consistent corrections. The **selected layer stays fixed** (the anchor).
 - Corrections are similarities in global world metres, composed after the current alignment and decomposed back into offset/rotation/scale about the pinned pivot (`warp::corrected_adjustment`). Identity corrections (the anchor) are skipped.
 - Assumes the calibrations are roughly right: the coarse search covers ±`SEARCH_RADIUS_M` (4 m), and fits implying more than `MAX_SCALE_CHANGE` / `MAX_ROTATION_DEG` or a shift beyond the search are rejected as implausible.
-- Per pair, only pyramid levels where the overlap has `MIN_LEVEL_OVERLAP_PX` are used, and samples are spread over the overlap (not the whole layer). Refinement is Levenberg–Marquardt: a step is kept only if the correlation rises.
+- Per pair, only pyramid levels where the overlap has `MIN_LEVEL_OVERLAP_PX` are used. The sampling stride comes from the overlap size, and only reference pixels the warp maps into the moving layer's valid bounds are visited (`LevelPair::sampling_region`), so cost scales with the overlap, not the layers. Refinement is Levenberg–Marquardt: a step is kept only if the correlation rises.
 - `solve_consistent` drops the pair disagreeing most with the global solution while it exceeds `MAX_CONSTRAINT_RESIDUAL_PX`. Within a single loop the misfit is shared, so only a lower-correlated (or multiply-looped) false match can be singled out.
-- Every pair ends with a `PairOutcome` (matched, too little texture, implausible, weak, inconsistent). The status names the anchor, each moved layer's shift/rotation/scale, every unused pair with its reason, and layers left unconnected to the anchor.
+- Every pair overlapping in at least `MIN_OVERLAP_PX` ends with a `PairOutcome` (used, too little texture, implausible, weak, inconsistent); smaller overlaps are not reported. The status names the anchor, each moved layer's shift/rotation/scale, every unused pair with its reason, and layers left unconnected to the anchor.
 - A running alignment snapshots each layer (tab id, homography, extent, adjustment, pivot) and finds tabs by id when the result arrives; any change discards it. Loading a project cancels it.
 - `warp::map_canvas` / `render_on` render single layers onto a shared canvas; `render_map` is built from them.
 - Tests: synthetic registration with rotation/scale/relighting, exact global solve, and an end-to-end case (photo misplaced by 1.2 m / 1.5° comes back within 5 cm / 0.1°).
