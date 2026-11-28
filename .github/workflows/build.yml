@@ -12,7 +12,7 @@ jobs:
     name: Format, lint and test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux GUI dependencies
         run: |
@@ -40,8 +40,9 @@ jobs:
     strategy:
       matrix:
         include:
-          # Apple Silicon macOS (M1/M2/M3/M4)
-          - os: macos-14
+          # Apple Silicon macOS. macos-latest is always an arm64 image; pinned versions get retired
+          # (macos-14 already has been), and the explicit target keeps the binary arm64 regardless.
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: HomoKuZel-macOS-AppleSilicon
           # Windows
@@ -54,7 +55,7 @@ jobs:
             artifact_name: HomoKuZel-Linux-x64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
@@ -106,7 +107,7 @@ jobs:
 
       - name: Upload macOS Bundle
         if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           # upload the zip FILE (not the directory) so artifact download preserves .app structure
@@ -114,14 +115,14 @@ jobs:
 
       - name: Upload Windows Binary
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: target/${{ matrix.target }}/release/homokuzel.exe
 
       - name: Upload Linux Binary
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: target/${{ matrix.target }}/release/homokuzel
