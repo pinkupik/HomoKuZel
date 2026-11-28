@@ -94,7 +94,7 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas â†
 
 - eframe 0.37 API: `App::ui(&mut self, ui, frame)`, `egui::Panel::{top,left,right}(..).show(ui, ..)`, `CentralPanel::default().show(ui, ..)`, `DragValue::range`, `Id::unique` (deterministic; `Id::new` is deprecated).
 - **Actions**: panels never open dialogs or change tabs. They return `Action`s (dropped files too, as `Action::OpenFile`), which go through `HomoKuzelApp::request` after layout. `request` asks for confirmation (`session::confirmation_for`) when the action would discard work; `perform` executes unconditionally.
-- **Unsaved changes** are derived: `is_modified()` compares `project_snapshot()` with `saved_project`, the baseline taken on save, load and startup. Never add a manual "modified" flag. The window title shows `*`, and closing the window with unsaved changes is intercepted (`CancelClose`, then a confirmable `Action::Quit`).
+- **Unsaved changes** are derived: `is_modified()` compares `project_snapshot()` with `saved_project`, the baseline taken on save, load and startup. Never add a manual "modified" flag, and don't cache `is_modified`: one in-memory snapshot per frame is cheap (no I/O), and a cache would need the same invalidation a flag does. The window title shows `*`, and closing the window with unsaved changes is intercepted (`CancelClose`, then a confirmable `Action::Quit`).
 - **Undo** uses `history::History<T>`, which stores snapshots. `observe(current, editing)` runs once per frame and records a step when a gesture ends (no pointer button held, no text field focused). Every edit is therefore covered without per-site bookkeeping. Point edits have per-tab history; Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y yield to a focused text field.
 - **Dirty flags**: an edit sets `tab.dirty` or `merged.dirty`. At the end of the frame, `recompute_dirty` recalibrates every dirty tab (cheap; the merge needs it) but **renders only what is visible**: the active tab's preview (`refresh_preview`, lazily, via `preview_stale`) or the merged map. Exports render separately.
 - **Preview quality**: while any pointer button is down, previews render at `PreviewQuality::Draft` (1024 px cap), then re-render at full quality on release (`needs_upgrade`). `MapPreview::store` reuses the GPU texture (`TextureHandle::set`) instead of allocating one per frame.
@@ -169,5 +169,5 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas â†
 ## Roadmap
 
 - Done: Phase 2 (horizon-aware calibration, range limit, overlay, outlier hint, shortcuts, preferences); Batch B (pinned pivot, visible-only rendering with draft quality, unsaved-changes guard, undo); track editor with simulator JSON import/export.
-- Ideas: caching `is_modified` instead of snapshotting every frame, feature-based (scale/rotation-invariant) matching for photos whose calibration is badly off.
+- Ideas: feature-based (scale/rotation-invariant) matching for photos whose calibration is badly off.
 - Windows-only code can be type-checked locally with `cargo check --target x86_64-pc-windows-gnu`.
