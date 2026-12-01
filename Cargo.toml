@@ -19,6 +19,10 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 anyhow = "1"
 rfd = "0.18"
 
+# Only to select the X11 backend (see src/window_backend.rs); must match eframe's winit.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 

@@ -41,48 +41,87 @@ impl HomoKuzelApp {
                 Err(e) => self.status = Status::error(format!("Cannot open: {e:#}")),
             }
         } else if dialogs::is_image_file(path) {
-            let target = match self.active {
-                ActiveTab::Image(i) if !self.tabs[i].has_image() => i,
-                _ => self.push_tab(),
-            };
-            self.open_image_in(ctx, target, path);
+            self.open_images(ctx, &[path.to_path_buf()]);
         } else {
             self.status = Status::error(format!("Unsupported file: {}", dialogs::display_name(path)));
         }
     }
 
-    pub(super) fn open_image_in(&mut self, ctx: &egui::Context, index: usize, path: &Path) {
-        let result = self.tabs[index].open_image(ctx, path);
-        // Selecting shows the tab's own status ("Loaded ..."); a failure overrides it.
-        self.select(ActiveTab::Image(index));
-        match result {
-            Ok(()) => {
-                self.prefs.remember_file(path);
-                self.merged.dirty = true;
+    /// Opens each photo in a tab of its own and shows the first one opened.
+    pub(super) fn open_images(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+        let mut first_opened = None;
+        let mut failures = Vec::new();
+        for path in paths {
+            match self.open_image_in_free_tab(ctx, path) {
+                Ok(index) => first_opened = first_opened.or(Some(index)),
+                Err(failure) => failures.push(failure),
             }
-            Err(e) => self.status = Status::error(format!("Failed to load {}: {e}", path.display())),
         }
+        // Selecting shows the tab's own status ("Loaded ...").
+        if let Some(index) = first_opened {
+            self.select(ActiveTab::Image(index));
+        }
+        let opened = paths.len() - failures.len();
+        if !failures.is_empty() {
+            let failures = failures.join("; ");
+            self.status = match opened {
+                0 => Status::error(failures),
+                _ => Status::warning(format!("Opened {opened} of {} photos. {failures}", paths.len())),
+            };
+        } else if opened > 1 {
+            self.status = Status::success(format!("Opened {opened} photos."));
+        }
+    }
+
+    /// Opens a photo in the active tab if that is empty, otherwise in a new
+    /// tab (none is left behind on failure). Returns the tab's index.
+    fn open_image_in_free_tab(&mut self, ctx: &egui::Context, path: &Path) -> Result<usize, String> {
+        let (index, is_new) = match self.active {
+            ActiveTab::Image(i) if !self.tabs[i].has_image() && self.tabs[i].points.is_empty() => (i, false),
+            _ => (self.push_tab(), true),
+        };
+        let result = self.open_image_in(ctx, index, path);
+        if result.is_err() && is_new {
+            self.close_tab(index);
+        }
+        result.map(|()| index)
+    }
+
+    /// Replaces the photo of tab `index` and selects that tab.
+    fn open_image_in(&mut self, ctx: &egui::Context, index: usize, path: &Path) -> Result<(), String> {
+        self.tabs[index].open_image(ctx, path).map_err(|e| format!("Failed to load {}: {e}", path.display()))?;
+        self.prefs.remember_file(path);
+        self.merged.dirty = true;
+        self.select(ActiveTab::Image(index));
+        Ok(())
     }
 
     pub(super) fn open_image_dialog(&mut self, ctx: &egui::Context) {
         let Some(path) = dialogs::pick_image(self.start_dir().as_deref()) else { return };
-        let target = match self.active {
-            ActiveTab::Image(i) => i,
-            ActiveTab::Merge => self.push_tab(),
-        };
-        self.open_image_in(ctx, target, &path);
+        match self.active {
+            ActiveTab::Image(i) => {
+                if let Err(failure) = self.open_image_in(ctx, i, &path) {
+                    self.status = Status::error(failure);
+                }
+            }
+            ActiveTab::Merge => self.open_images(ctx, &[path]),
+        }
     }
 
-    /// Adds a tab for a picked photo; cancelling the picker adds nothing.
+    /// Opens the picked photos; cancelling the picker adds nothing.
     pub(super) fn add_image_tab_dialog(&mut self, ctx: &egui::Context) {
-        let Some(path) = dialogs::pick_image(self.start_dir().as_deref()) else { return };
-        let index = self.push_tab();
-        self.open_image_in(ctx, index, &path);
+        if let Some(paths) = dialogs::pick_images(self.start_dir().as_deref()) {
+            self.open_images(ctx, &paths);
+        }
     }
 
-    /// Files dropped onto the window, as (confirmable) open actions.
+    /// Files dropped onto the window, as (confirmable) open actions; photos
+    /// are opened together.
     pub(super) fn dropped_files(&self, ctx: &egui::Context) -> Vec<Action> {
-        ctx.input(|i| i.raw.dropped_files.iter().map(|f| Action::OpenFile(f.path().to_path_buf())).collect())
+        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let (images, others): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| dialogs::is_image_file(p));
+        let open_images = (!images.is_empty()).then_some(Action::OpenImages(images));
+        others.into_iter().map(Action::OpenFile).chain(open_images).collect()
     }
 
     // ----- Projects ---------------------------------------------------------
@@ -272,5 +311,49 @@ impl HomoKuzelApp {
             }
             Err(e) => Status::error(format!("Export failed: {e:#}")),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::preferences::Preferences;
+
+    fn app() -> HomoKuzelApp {
+        HomoKuzelApp::with_preferences(&egui::Context::default(), Preferences::default())
+    }
+
+    fn photo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("homokuzel_file_ops_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        image::RgbImage::new(4, 3).save(&path).unwrap();
+        path
+    }
+
+    fn tab_names(app: &HomoKuzelApp) -> Vec<&str> {
+        app.tabs.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    #[test]
+    fn several_photos_open_in_their_own_tabs_and_the_first_is_shown() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.open_images(&ctx, &[photo("a.png"), photo("b.png"), photo("c.png")]);
+        assert_eq!(tab_names(&app), ["a.png", "b.png", "c.png"], "the empty first tab is used");
+        assert_eq!(app.active, ActiveTab::Image(0));
+
+        app.open_images(&ctx, &[photo("d.png")]);
+        assert_eq!(tab_names(&app), ["a.png", "b.png", "c.png", "d.png"], "existing photos are kept");
+        assert_eq!(app.active, ActiveTab::Image(3));
+    }
+
+    #[test]
+    fn an_unreadable_photo_does_not_stop_the_others_or_leave_an_empty_tab() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.open_images(&ctx, &[photo("ok1.png"), PathBuf::from("missing.png"), photo("ok2.png")]);
+        assert_eq!(tab_names(&app), ["ok1.png", "ok2.png"]);
+        assert!(app.tabs.iter().all(ImageTab::has_image));
     }
 }

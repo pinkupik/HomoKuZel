@@ -12,12 +12,19 @@ mod photo;
 mod project;
 mod track;
 mod warp;
+mod window_backend;
 
 use std::path::PathBuf;
 
 use cli::Command;
 
 const INITIAL_WINDOW_SIZE: [f32; 2] = [1400.0, 900.0];
+
+/// Identifies the window to the desktop (Wayland app id, X11 WM_CLASS). Must
+/// match `StartupWMClass` in packaging/linux/homokuzel.desktop.
+const APP_ID: &str = "homokuzel";
+/// File eframe stores preferences in, inside its storage directory.
+const PREFERENCES_FILE: &str = "app.ron";
 
 fn main() -> anyhow::Result<()> {
     let command = cli::parse_args(std::env::args().skip(1));
@@ -42,12 +49,21 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_gui(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size(INITIAL_WINDOW_SIZE).with_title(app::APP_TITLE);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(INITIAL_WINDOW_SIZE)
+        .with_title(app::APP_TITLE)
+        .with_app_id(APP_ID);
     if let Some(icon) = app::assets::window_icon() {
         viewport = viewport.with_icon(icon);
     }
 
-    let native_options = eframe::NativeOptions { viewport, ..Default::default() };
+    let native_options = eframe::NativeOptions {
+        viewport,
+        event_loop_builder: window_backend::event_loop_hook(),
+        // Keyed by the title, as before the app id existed, so preferences survive.
+        persistence_path: eframe::storage_dir(app::APP_TITLE).map(|dir| dir.join(PREFERENCES_FILE)),
+        ..Default::default()
+    };
     eframe::run_native(
         app::APP_TITLE,
         native_options,

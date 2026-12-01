@@ -68,7 +68,7 @@ impl HomoKuzelApp {
             Action::OpenImage => match self.active {
                 ActiveTab::Image(i) if !self.tabs[i].points.is_empty() => discard(format!(
                     "Replace the photo in \"{}\"? Its {} reference points belong to the current photo and will \
-                     be deleted. (Use \"+ Add Image\" to add another photo instead.)",
+                     be deleted. (Use \"+ Add Images\" to add other photos instead.)",
                     self.tabs[i].name,
                     self.tabs[i].points.len()
                 )),

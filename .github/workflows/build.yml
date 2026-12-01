@@ -105,6 +105,17 @@ jobs:
           # zip it ourselves so the .app folder name is preserved in the archive
           zip -r "HomoKuZel-macOS.zip" "HomoKuZel.app"
 
+      # A tarball, because artifact zips drop the executable bit.
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          package="${{ matrix.artifact_name }}"
+          mkdir "$package"
+          cp "target/${{ matrix.target }}/release/homokuzel" packaging/linux/homokuzel.desktop "$package/"
+          cp assets/icon.png "$package/homokuzel.png"
+          install -m755 packaging/linux/install.sh "$package/install.sh"
+          tar -czf "$package.tar.gz" "$package"
+
       - name: Upload macOS Bundle
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v7
@@ -120,9 +131,9 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: target/${{ matrix.target }}/release/homokuzel.exe
 
-      - name: Upload Linux Binary
+      - name: Upload Linux Archive
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
-          path: target/${{ matrix.target }}/release/homokuzel
+          path: ${{ matrix.artifact_name }}.tar.gz

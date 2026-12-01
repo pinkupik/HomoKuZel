@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=HomoKuŽel
+Comment=Turn overlapping drone photos of a racetrack into one metric map
+Exec=homokuzel %f
+Icon=homokuzel
+Terminal=false
+Categories=Graphics;
+StartupWMClass=homokuzel

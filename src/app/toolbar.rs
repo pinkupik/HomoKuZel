@@ -126,7 +126,7 @@ impl HomoKuzelApp {
                     actions.push(Action::CloseTab(i));
                 }
             }
-            if ui.button("+ Add Image").on_hover_text("Add another drone photo to this project").clicked() {
+            if ui.button("+ Add Images").on_hover_text("Add one or more drone photos to this project").clicked() {
                 actions.push(Action::AddImageTab);
             }
 

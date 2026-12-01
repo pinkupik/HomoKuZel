@@ -45,6 +45,10 @@ pub fn pick_image(start_dir: Option<&Path>) -> Option<PathBuf> {
     dialog("Open Drone Photo", start_dir).add_filter("Image Files", IMAGE_EXTENSIONS).pick_file()
 }
 
+pub fn pick_images(start_dir: Option<&Path>) -> Option<Vec<PathBuf>> {
+    dialog("Add Drone Photos", start_dir).add_filter("Image Files", IMAGE_EXTENSIONS).pick_files()
+}
+
 pub fn pick_project(start_dir: Option<&Path>) -> Option<PathBuf> {
     dialog("Load Project", start_dir).add_filter("HomoKuŽel Project (*.json)", PROJECT_EXTENSIONS).pick_file()
 }

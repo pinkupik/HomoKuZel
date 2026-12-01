@@ -11,7 +11,7 @@ Built in Rust with [egui](https://github.com/emilk/egui).
 - **Live preview** — the rectified output updates instantly as you add, move, or edit points
 - **Per-point error feedback** — color-coded reprojection error (green < 5 cm, yellow < 20 cm, red beyond) so bad clicks are obvious at a glance
 - **Native file dialogs** — open images, save/load projects (.json), export output via OS file pickers
-- **Drag and drop** — drop image or project files directly into the window
+- **Drag and drop** — drop one or more images, or a project file, directly into the window
 - **Headless export** — `homokuzel export project.json output.png --grid` for scripting / CI
 - **Cross-platform** — builds on Windows, macOS (Apple Silicon), and Linux
 
@@ -29,6 +29,12 @@ sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
 ```bash
 cargo build --release
 ```
+
+### Installing on Linux
+
+The Linux download is an archive. Unpack it and run `./install.sh` to add HomoKuŽel, with its icon, to your application menu (per user, no root needed). A bare Linux binary cannot carry a file icon.
+
+On Wayland desktops the app runs through XWayland, because the windowing library (winit) supports neither dropped files nor window icons on native Wayland. To force native Wayland, run it with `DISPLAY=` (empty).
 
 ## Usage
 
