@@ -12,15 +12,28 @@ branch=$2
 # Tag and manifest name must match src/updater.rs.
 TAG=continuous
 MANIFEST=update.json
-LINUX_TARGET=x86_64-unknown-linux-gnu
 LINUX_PACKAGE=HomoKuZel-Linux-x64
-linux_binary=homokuzel-$LINUX_TARGET
+# Bare binaries for the updater, by target. The macOS one comes from the build
+# job, unlike the one in the .app signed on its own.
+LINUX_TARGET=x86_64-unknown-linux-gnu
+LINUX_BINARY=homokuzel-$LINUX_TARGET
+WINDOWS_TARGET=x86_64-pc-windows-msvc
+WINDOWS_BINARY=homokuzel.exe
+MACOS_TARGET=aarch64-apple-darwin
+MACOS_BINARY=homokuzel-$MACOS_TARGET
 
-# The updater wants the bare binary.
-tar -xzf "$LINUX_PACKAGE.tar.gz" -O "$LINUX_PACKAGE/homokuzel" > "$linux_binary"
-jq -n --arg commit "$commit" --arg target "$LINUX_TARGET" --arg file "$linux_binary" \
-    --arg sha256 "$(sha256sum "$linux_binary" | cut -d ' ' -f 1)" \
-    '{commit: $commit, assets: {($target): {file: $file, sha256: $sha256}}}' > "$MANIFEST"
+# Adds a target's binary to the manifest.
+add_asset() {
+    jq --arg target "$1" --arg file "$2" --arg sha256 "$(sha256sum "$2" | cut -d ' ' -f 1)" \
+        '.assets[$target] = {file: $file, sha256: $sha256}' "$MANIFEST" > "$MANIFEST.new"
+    mv "$MANIFEST.new" "$MANIFEST"
+}
+
+tar -xzf "$LINUX_PACKAGE.tar.gz" -O "$LINUX_PACKAGE/homokuzel" > "$LINUX_BINARY"
+jq -n --arg commit "$commit" '{commit: $commit, assets: {}}' > "$MANIFEST"
+add_asset "$LINUX_TARGET" "$LINUX_BINARY"
+add_asset "$WINDOWS_TARGET" "$WINDOWS_BINARY"
+add_asset "$MACOS_TARGET" "$MACOS_BINARY"
 
 if [ -n "${DRY_RUN:-}" ]; then
     exit 0
@@ -39,6 +52,7 @@ if gh release view "$TAG" > /dev/null 2>&1; then
 else
     gh release create "$TAG" --target "$commit" --title "Latest build" --notes "Build of $commit"
 fi
-gh release upload "$TAG" --clobber ./*.tar.gz ./*.zip ./*.exe "$linux_binary"
+gh release upload "$TAG" --clobber ./*.tar.gz ./*.zip \
+    "$LINUX_BINARY" "$WINDOWS_BINARY" "$MACOS_BINARY"
 # Last, so that it never announces a binary that isn't there yet.
 gh release upload "$TAG" --clobber "$MANIFEST"

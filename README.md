@@ -38,7 +38,9 @@ On Wayland desktops the app runs through XWayland, because the windowing library
 
 ### Updates
 
-Every push to `main` that passes CI is published as the [latest build](https://github.com/pinkupik/HomoKuZel/releases/tag/continuous). Linux binaries from there update themselves: at startup the app checks for a newer build in the background, verifies its checksum, test-runs it and replaces its own file, and the toolbar tells you to restart. Untick **Auto-update** to turn that off, or run `homokuzel update` to update by hand. Binaries you build yourself never update themselves, and neither do the Windows and macOS builds. Only the binary is updated, not the icon or the launcher entry.
+Every push to `main` that passes CI is published as the [latest build](https://github.com/pinkupik/HomoKuZel/releases/tag/continuous). Binaries from there update themselves: at startup the app checks for a newer build in the background, verifies its checksum, test-runs it and replaces its own file, and the toolbar tells you to restart. Untick **Auto-update** to turn that off, or run `homokuzel update` to update by hand. Binaries you build yourself never update themselves. Only the binary is updated, not the icon or the launcher entry.
+
+On Windows the replaced version stays next to the new one as `homokuzel.old-….exe` until the next start, because a running program can't be deleted. On macOS, move the app to the Applications folder first: macOS runs freshly downloaded apps from a read-only copy.
 
 ## Usage
 

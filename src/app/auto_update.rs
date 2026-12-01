@@ -29,6 +29,7 @@ impl HomoKuzelApp {
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            updater.remove_retired();
             let Some(outcome) = update(&updater) else { return };
             // The receiver is gone if the app is closing; nothing to do then.
             let _ = sender.send(outcome);

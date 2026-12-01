@@ -43,7 +43,7 @@ USAGE:
 
     homokuzel update
         Replace this binary with the build of the newest commit on GitHub.
-        Installed Linux builds also do this in the background at startup.
+        The GUI also does this in the background at startup.
 ";
 
 pub enum Command {
@@ -123,7 +123,7 @@ pub fn run_export_track(project_file: &Path, output: &Path, relative_to_car: boo
 /// Updates the running binary to the newest published build.
 pub fn run_update() -> anyhow::Result<()> {
     let updater = Updater::for_this_build()
-        .context("this build cannot update itself (only Linux binaries from the GitHub release can)")?;
+        .context("this build cannot update itself (only binaries from the GitHub release can)")?;
     match updater.check()? {
         Some(update) => {
             updater.install(&update)?;

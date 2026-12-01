@@ -30,7 +30,7 @@ cargo run -- export proj.json out.png --grid   # headless merged export, no wind
 
 - Requires Rust **≥ 1.95** (egui 0.37 MSRV).
 - Linux needs the X11/GL headers listed in README.md. eframe is built with both `x11` and `wayland`.
-- CI (`.github/workflows/build.yml`) runs a `check` job (fmt, clippy, test) and then builds macOS arm64 (.app zip), Windows x64 and Linux x64. On pushes to `main`, a `release` job (`packaging/publish_release.sh`) publishes them as the `continuous` release; its tag, manifest format and file names must match `updater.rs`.
+- CI (`.github/workflows/build.yml`) runs a `check` job (fmt, clippy, test), tests on Windows and macOS, and then builds macOS arm64 (.app zip), Windows x64 and Linux x64. On pushes to `main`, a `release` job (`packaging/publish_release.sh`) publishes them as the `continuous` release; its tag, manifest format and file names must match `updater.rs`.
 
 ## Source layout
 
@@ -46,7 +46,7 @@ Pure logic (no egui; unit-tested):
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
 | `georef.rs` | Georeference sidecars for exported PNGs (`.pgw` world file + `.georef.json`), `save_georeferenced_png` (used by GUI and CLI), `resolution_note` (warns when the size cap lowered px/m) |
 | `photo.rs` | `photo::load` (decode + apply EXIF orientation; GUI and CLI) and `upright_points` (converts `PixelFrame::Stored` points of old projects) |
-| `updater.rs` | Linux self-update from the rolling `continuous` GitHub release: `Updater::check` (manifest commit ≠ `HOMOKUZEL_COMMIT`) and `install` (sha256, test-run, atomic rename). `for_this_build` is `None` unless CI set the commit, so dev builds never replace themselves |
+| `updater.rs` | Self-update (Linux, Windows, macOS arm64) from the rolling `continuous` GitHub release: `Updater::check` (manifest commit ≠ `HOMOKUZEL_COMMIT`) and `install` (sha256, test-run, rename; Windows moves the running exe aside first and `remove_retired` deletes it at the next start; macOS re-signs the `.app`). `for_this_build` is `None` unless CI set the commit, so dev builds never replace themselves |
 | `window_backend.rs` | Linux: prefer X11/XWayland when `DISPLAY` is set, because winit 0.30's Wayland backend has no file drop and no window icon |
 | `console.rs` | Windows: attach to the parent console for CLI runs (release builds use the GUI subsystem) |
 | `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it, `track`), legacy migration, `resolve_image_path` / `portable_image_path` |
@@ -174,4 +174,4 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 
 - Done: Phase 2 (horizon-aware calibration, range limit, overlay, outlier hint, shortcuts, preferences); Batch B (pinned pivot, visible-only rendering with draft quality, unsaved-changes guard, undo); track editor with simulator JSON import/export.
 - Ideas: feature-based (scale/rotation-invariant) matching for photos whose calibration is badly off.
-- Windows-only code can be type-checked locally with `cargo check --target x86_64-pc-windows-gnu`.
+- Windows-only code can be type-checked locally with `cargo check --target x86_64-pc-windows-gnu` (needs the target and a mingw-w64 gcc, because `ring` compiles C).

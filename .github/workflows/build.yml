@@ -33,9 +33,25 @@ jobs:
       - name: Test
         run: cargo test
 
+  # Linux is tested by `check`.
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test
+
   build:
     name: Build on ${{ matrix.os }} (${{ matrix.target }})
-    needs: check
+    needs: [check, test]
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -77,6 +93,8 @@ jobs:
       - name: Package macOS .app Bundle
         if: runner.os == 'macOS'
         run: |
+          # the bare binary is what installed apps update from
+          cp "target/${{ matrix.target }}/release/homokuzel" "homokuzel-${{ matrix.target }}"
           mkdir -p "HomoKuZel.app/Contents/MacOS"
           mkdir -p "HomoKuZel.app/Contents/Resources"
           cp "target/${{ matrix.target }}/release/homokuzel" "HomoKuZel.app/Contents/MacOS/HomoKuZel"
@@ -125,7 +143,9 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           # upload the zip FILE (not the directory) so artifact download preserves .app structure
-          path: HomoKuZel-macOS.zip
+          path: |
+            HomoKuZel-macOS.zip
+            homokuzel-${{ matrix.target }}
 
       - name: Upload Windows Binary
         if: runner.os == 'Windows'
