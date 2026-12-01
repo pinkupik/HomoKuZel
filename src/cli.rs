@@ -10,10 +10,12 @@ use crate::georef;
 use crate::photo;
 use crate::project::{self, ImageTabRecord, Project};
 use crate::track::{self, ConeKind, TrackLayout};
+use crate::updater::Updater;
 use crate::warp::{self, MapLayer, RenderParams};
 
 const EXPORT_COMMAND: &str = "export";
 const EXPORT_TRACK_COMMAND: &str = "export-track";
+const UPDATE_COMMAND: &str = "update";
 const DEFAULT_EXPORT_FILE: &str = "homokuzel_output.png";
 const DEFAULT_TRACK_FILE: &str = "map.json";
 const GRID_FLAG: &str = "--grid";
@@ -38,12 +40,17 @@ USAGE:
         Write the project's track (cones, car start, start/finish lines) as a
         simulator map JSON. --relative-to-car expresses everything in the car's
         frame (car at the origin, heading 0).
+
+    homokuzel update
+        Replace this binary with the build of the newest commit on GitHub.
+        Installed Linux builds also do this in the background at startup.
 ";
 
 pub enum Command {
     Gui { initial_file: Option<PathBuf> },
     Export { project: PathBuf, output: PathBuf, with_grid: bool },
     ExportTrack { project: PathBuf, output: PathBuf, relative_to_car: bool },
+    Update,
     Help,
 }
 
@@ -77,6 +84,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Comm
             let (project, output) = project_and_output(EXPORT_TRACK_COMMAND, rest, DEFAULT_TRACK_FILE)?;
             Ok(Command::ExportTrack { project, output, relative_to_car: has_flag(RELATIVE_TO_CAR_FLAG) })
         }
+        [UPDATE_COMMAND] => Ok(Command::Update),
+        [UPDATE_COMMAND, ..] => anyhow::bail!("{UPDATE_COMMAND} takes no arguments"),
         [] => Ok(Command::Gui { initial_file: None }),
         [file] => Ok(Command::Gui { initial_file: Some(file.into()) }),
         _ => anyhow::bail!("the GUI takes at most one file"),
@@ -108,6 +117,20 @@ pub fn run_export_track(project_file: &Path, output: &Path, relative_to_car: boo
     let counts: Vec<String> =
         ConeKind::ALL.iter().map(|&kind| format!("{} {}", layout.count(kind), kind.label().to_lowercase())).collect();
     println!("Wrote {} ({} cones)", output.display(), counts.join(", "));
+    Ok(())
+}
+
+/// Updates the running binary to the newest published build.
+pub fn run_update() -> anyhow::Result<()> {
+    let updater = Updater::for_this_build()
+        .context("this build cannot update itself (only Linux binaries from the GitHub release can)")?;
+    match updater.check()? {
+        Some(update) => {
+            updater.install(&update)?;
+            println!("Updated to {}", update.short_commit());
+        }
+        None => println!("Already up to date"),
+    }
     Ok(())
 }
 
@@ -229,6 +252,12 @@ mod tests {
         assert_eq!(project, Path::new("p.json"));
         assert_eq!(output, Path::new(DEFAULT_TRACK_FILE));
         assert!(relative_to_car);
+    }
+
+    #[test]
+    fn parses_update_without_arguments() {
+        assert!(matches!(parse_args(args(&["update"])), Ok(Command::Update)));
+        assert!(parse_args(args(&["update", "x"])).is_err());
     }
 
     #[test]

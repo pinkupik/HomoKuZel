@@ -8,6 +8,7 @@
 
 pub mod assets;
 mod auto_align;
+mod auto_update;
 mod confirm;
 mod dialogs;
 mod file_ops;
@@ -35,6 +36,8 @@ use overlay::WorldView;
 
 pub use crate::project::RenderSettings;
 use crate::project::{LayerAdjustment, Project};
+use crate::updater::Updater;
+use auto_update::AutoUpdate;
 use confirm::Confirmation;
 use image_tab::ImageTab;
 use map_preview::PreviewQuality;
@@ -97,6 +100,9 @@ pub struct HomoKuzelApp {
     /// the set of tabs changes.
     alignment_history: History<Vec<LayerAdjustment>>,
     pending_alignment: Option<auto_align::PendingAlignment>,
+    auto_update: AutoUpdate,
+    /// Whether this build can update itself (offers the setting).
+    can_auto_update: bool,
     project_path: Option<PathBuf>,
     status: Status,
     /// The project as last saved or loaded; "modified" is a difference from it.
@@ -111,6 +117,7 @@ pub struct HomoKuzelApp {
 impl HomoKuzelApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         let mut app = Self::with_preferences(&cc.egui_ctx, Preferences::load(cc.storage));
+        app.start_auto_update(&cc.egui_ctx);
         if let Some(path) = initial_file {
             app.open_path(&cc.egui_ctx, &path);
         }
@@ -130,6 +137,8 @@ impl HomoKuzelApp {
             track: TrackEditor::default(),
             alignment_history: History::new(Vec::new()),
             pending_alignment: None,
+            auto_update: AutoUpdate::default(),
+            can_auto_update: Updater::for_this_build().is_some(),
             project_path: None,
             status: Status::info("Load an image or project to begin."),
             saved_project: Project::default(),
@@ -380,6 +389,7 @@ impl eframe::App for HomoKuzelApp {
         }
         self.confirmation_ui(&ctx);
         self.poll_auto_align(&ctx);
+        self.poll_auto_update();
 
         self.observe_edits(&ctx);
         if let Some(status) = self.recompute_dirty(&ctx) {

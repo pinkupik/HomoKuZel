@@ -14,13 +14,15 @@ pub struct Preferences {
     pub export_with_grid: bool,
     /// Draw the metric grid and cursor coordinates in map views.
     pub show_view_grid: bool,
+    /// Install new builds at startup (only builds that can update themselves).
+    pub auto_update: bool,
     /// Folder of the most recently opened or saved file.
     pub last_dir: Option<PathBuf>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { export_with_grid: true, show_view_grid: true, last_dir: None }
+        Self { export_with_grid: true, show_view_grid: true, auto_update: true, last_dir: None }
     }
 }
 

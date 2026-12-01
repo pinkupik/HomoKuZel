@@ -36,6 +36,10 @@ The Linux download is an archive. Unpack it and run `./install.sh` to add HomoKu
 
 On Wayland desktops the app runs through XWayland, because the windowing library (winit) supports neither dropped files nor window icons on native Wayland. To force native Wayland, run it with `DISPLAY=` (empty).
 
+### Updates
+
+Every push to `main` that passes CI is published as the [latest build](https://github.com/pinkupik/HomoKuZel/releases/tag/continuous). Linux binaries from there update themselves: at startup the app checks for a newer build in the background, verifies its checksum, test-runs it and replaces its own file, and the toolbar tells you to restart. Untick **Auto-update** to turn that off, or run `homokuzel update` to update by hand. Binaries you build yourself never update themselves, and neither do the Windows and macOS builds. Only the binary is updated, not the icon or the launcher entry.
+
 ## Usage
 
 ```bash

@@ -69,6 +69,9 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
+        env:
+          # Only builds that get published know their commit and update themselves.
+          HOMOKUZEL_COMMIT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || '' }}
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package macOS .app Bundle
@@ -137,3 +140,27 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}.tar.gz
+
+  release:
+    name: Publish rolling release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One at a time, so two runs can't interleave their uploads.
+    concurrency: rolling-release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh ../packaging/publish_release.sh "$GITHUB_SHA" "$GITHUB_REF_NAME"

@@ -3,6 +3,8 @@ name = "homokuzel"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
+# The updater downloads releases from here.
+repository = "https://github.com/pinkupik/HomoKuZel"
 
 [[bin]]
 name = "homokuzel"
@@ -18,6 +20,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 anyhow = "1"
 rfd = "0.18"
+sha2 = "0.11"
+ureq = "3"
 
 # Only to select the X11 backend (see src/window_backend.rs); must match eframe's winit.
 [target.'cfg(target_os = "linux")'.dependencies]

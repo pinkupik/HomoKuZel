@@ -11,6 +11,7 @@ mod homography;
 mod photo;
 mod project;
 mod track;
+mod updater;
 mod warp;
 mod window_backend;
 
@@ -37,6 +38,7 @@ fn main() -> anyhow::Result<()> {
         Ok(Command::ExportTrack { project, output, relative_to_car }) => {
             cli::run_export_track(&project, &output, relative_to_car)
         }
+        Ok(Command::Update) => cli::run_update(),
         Ok(Command::Help) => {
             print!("{}", cli::USAGE);
             Ok(())

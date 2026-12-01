@@ -30,7 +30,7 @@ cargo run -- export proj.json out.png --grid   # headless merged export, no wind
 
 - Requires Rust **≥ 1.95** (egui 0.37 MSRV).
 - Linux needs the X11/GL headers listed in README.md. eframe is built with both `x11` and `wayland`.
-- CI (`.github/workflows/build.yml`) runs a `check` job (fmt, clippy, test) and then builds macOS arm64 (.app zip), Windows x64 and Linux x64.
+- CI (`.github/workflows/build.yml`) runs a `check` job (fmt, clippy, test) and then builds macOS arm64 (.app zip), Windows x64 and Linux x64. On pushes to `main`, a `release` job (`packaging/publish_release.sh`) publishes them as the `continuous` release; its tag, manifest format and file names must match `updater.rs`.
 
 ## Source layout
 
@@ -46,6 +46,7 @@ Pure logic (no egui; unit-tested):
 | `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
 | `georef.rs` | Georeference sidecars for exported PNGs (`.pgw` world file + `.georef.json`), `save_georeferenced_png` (used by GUI and CLI), `resolution_note` (warns when the size cap lowered px/m) |
 | `photo.rs` | `photo::load` (decode + apply EXIF orientation; GUI and CLI) and `upright_points` (converts `PixelFrame::Stored` points of old projects) |
+| `updater.rs` | Linux self-update from the rolling `continuous` GitHub release: `Updater::check` (manifest commit ≠ `HOMOKUZEL_COMMIT`) and `install` (sha256, test-run, atomic rename). `for_this_build` is `None` unless CI set the commit, so dev builds never replace themselves |
 | `window_backend.rs` | Linux: prefer X11/XWayland when `DISPLAY` is set, because winit 0.30's Wayland backend has no file drop and no window icon |
 | `console.rs` | Windows: attach to the parent console for CLI runs (release builds use the GUI subsystem) |
 | `project.rs` | Serde project format (`Project`, `RenderSettings` flattened into it, `track`), legacy migration, `resolve_image_path` / `portable_image_path` |
@@ -58,6 +59,7 @@ GUI (`src/app/`):
 |---|---|
 | `mod.rs` | `HomoKuzelApp`, `ActiveTab`, `Action`. Tab management, `perform`, undo dispatch, `recompute_dirty`, the frame layout, `App::save` |
 | `auto_align.rs` | Runs `align::align` on a worker thread (input prepared on the UI thread), polls the result, applies it as one undoable step; results are discarded if alignments changed meanwhile |
+| `auto_update.rs` | Runs `updater` on a worker thread at startup (preference `auto_update`), polls the result |
 | `session.rs` | Protecting work: `project_snapshot`, `is_modified`, `confirmation_for`, `request`, close interception, window title |
 | `confirm.rs` | The "discard work?" modal |
 | `history.rs` | Generic snapshot undo/redo (`History<T>`) |

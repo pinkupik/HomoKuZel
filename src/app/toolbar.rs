@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 
 use egui::{DragValue, RichText};
 
+use super::auto_update::AutoUpdate;
 use super::merge_view::enabled_calibrated_count;
 use super::shortcuts;
 use super::{theme, Action, ActiveTab, HomoKuzelApp};
@@ -103,7 +104,20 @@ impl HomoKuzelApp {
             if ui.add_enabled(self.can_export(), egui::Button::new(label)).on_hover_text(hint).clicked() {
                 actions.push(Action::Export);
             }
+            self.update_controls(ui);
         });
+    }
+
+    fn update_controls(&mut self, ui: &mut egui::Ui) {
+        if self.can_auto_update {
+            ui.separator();
+            ui.checkbox(&mut self.prefs.auto_update, "Auto-update")
+                .on_hover_text("Install the newest version from GitHub when the app starts");
+        }
+        if let AutoUpdate::Installed { commit } = &self.auto_update {
+            let notice = format!("Updated to {commit} – restart to use it");
+            ui.label(RichText::new(notice).color(theme::SUCCESS));
+        }
     }
 
     pub(super) fn can_export(&self) -> bool {
