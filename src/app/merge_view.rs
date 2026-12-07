@@ -13,6 +13,7 @@ use super::Action;
 use super::RenderSettings;
 use crate::calibration::MIN_POINTS;
 use crate::geometry::WorldExtent;
+use crate::progress::Progress;
 use crate::project::LayerAdjustment;
 use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
 
@@ -20,6 +21,7 @@ const MERGED_TEXTURE_NAME: &str = "merged_map";
 /// World area shown when there is neither a calibrated photo nor a track.
 const EMPTY_WORLD_EXTENT: WorldExtent = WorldExtent { x_min: -50.0, x_max: 50.0, y_min: -50.0, y_max: 50.0 };
 const LAYER_LIST_MAX_HEIGHT: f32 = 180.0;
+const BUSY_HINT: &str = super::task::BUSY_HINT;
 
 // Ranges limit dragging only; values outside them (e.g. from a hand-edited
 // project) are kept as they are rather than silently clamped.
@@ -90,7 +92,7 @@ impl MergedMap {
 /// Composites every enabled, calibrated tab.
 pub fn render_layers(tabs: &[ImageTab], settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
     let layers: Vec<MapLayer> = tabs.iter().filter_map(ImageTab::map_layer).collect();
-    warp::render_map(&layers, &RenderParams::new(settings, max_canvas_dim))
+    warp::render_map(&layers, &RenderParams::new(settings, max_canvas_dim), &Progress::new()).ok()?
 }
 
 pub fn enabled_calibrated_count(tabs: &[ImageTab]) -> usize {
@@ -147,26 +149,18 @@ pub fn mode_selector(ui: &mut egui::Ui, mode: &mut MergeMode) {
     ui.separator();
 }
 
-/// "Auto-align layers" (or a progress note while it runs).
-pub fn auto_align_button(ui: &mut egui::Ui, running: bool) -> Option<Action> {
-    let mut action = None;
-    ui.horizontal(|ui| {
-        if running {
-            ui.spinner();
-            ui.label("Aligning layers…");
-        } else if ui
-            .button("Auto-align layers")
-            .on_hover_text(
-                "Match overlapping photos by their image content and adjust offset, rotation and scale so they \
-                 line up. The selected layer stays fixed. Undo with Ctrl+Z.",
-            )
-            .clicked()
-        {
-            action = Some(Action::AutoAlign);
-        }
-    });
+/// "Auto-align layers"; disabled while a background task runs (its progress
+/// shows in the toolbar).
+pub fn auto_align_button(ui: &mut egui::Ui, busy: bool) -> Option<Action> {
+    let button = ui
+        .add_enabled(!busy, egui::Button::new("Auto-align layers"))
+        .on_hover_text(
+            "Match overlapping photos by their image content and adjust offset, rotation and scale so they line \
+             up. The selected layer stays fixed. Undo with Ctrl+Z.",
+        )
+        .on_disabled_hover_text(BUSY_HINT);
     ui.separator();
-    action
+    button.clicked().then_some(Action::AutoAlign)
 }
 
 /// Side panel: layer list and alignment of the selected layer. Returns

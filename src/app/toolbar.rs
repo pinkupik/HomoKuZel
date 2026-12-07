@@ -7,6 +7,7 @@ use egui::{DragValue, RichText};
 use super::auto_update::AutoUpdate;
 use super::merge_view::enabled_calibrated_count;
 use super::shortcuts;
+use super::task;
 use super::{theme, Action, ActiveTab, HomoKuzelApp};
 
 const ROW_SPACING: f32 = 2.0;
@@ -60,6 +61,7 @@ impl HomoKuzelApp {
             self.tab_bar(ui, &mut actions);
             row_separator(ui);
             ui.label(RichText::new(&self.status.text).color(self.status.color()));
+            actions.extend(self.task_bar(ui));
             ui.add_space(ROW_SPACING);
         });
         actions
@@ -76,7 +78,7 @@ impl HomoKuzelApp {
                 ("Load Project...", "Load a saved calibration project (.json)", Action::LoadProject),
             ];
             for (label, hint, action) in buttons {
-                if ui.button(label).on_hover_text(hint_with_shortcut(ui, hint, &action)).clicked() {
+                if self.action_button(ui, label, hint, &action, true) {
                     actions.push(action);
                 }
             }
@@ -100,8 +102,7 @@ impl HomoKuzelApp {
                 ActiveTab::Image(_) => ("Export Birdseye...", "Export full-resolution rectified PNG of this image"),
                 ActiveTab::Merge => ("Export Merged Map...", "Export full-resolution merged composite PNG"),
             };
-            let hint = hint_with_shortcut(ui, hint, &Action::Export);
-            if ui.add_enabled(self.can_export(), egui::Button::new(label)).on_hover_text(hint).clicked() {
+            if self.action_button(ui, label, hint, &Action::Export, self.can_export()) {
                 actions.push(Action::Export);
             }
             self.update_controls(ui);
@@ -118,6 +119,18 @@ impl HomoKuzelApp {
             let notice = format!("Updated to {commit} – restart to use it");
             ui.label(RichText::new(notice).color(theme::SUCCESS));
         }
+    }
+
+    /// A button for `action`, disabled unless `available` and the action
+    /// needn't wait for the running task. Returns whether it was clicked.
+    fn action_button(&self, ui: &mut egui::Ui, label: &str, hint: &str, action: &Action, available: bool) -> bool {
+        let hint = hint_with_shortcut(ui, hint, action);
+        let waits = !self.can_start(action);
+        let disabled_hint = if waits { task::BUSY_HINT } else { hint.as_str() };
+        ui.add_enabled(available && !waits, egui::Button::new(label))
+            .on_hover_text(hint.as_str())
+            .on_disabled_hover_text(disabled_hint)
+            .clicked()
     }
 
     pub(super) fn can_export(&self) -> bool {
@@ -140,7 +153,8 @@ impl HomoKuzelApp {
                     actions.push(Action::CloseTab(i));
                 }
             }
-            if ui.button("+ Add Images").on_hover_text("Add one or more drone photos to this project").clicked() {
+            let hint = "Add one or more drone photos to this project";
+            if self.action_button(ui, "+ Add Images", hint, &Action::AddImageTab, true) {
                 actions.push(Action::AddImageTab);
             }
 

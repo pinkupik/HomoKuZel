@@ -20,8 +20,13 @@ use nalgebra::{DMatrix, DVector, Matrix3, Matrix4, Vector4};
 use rayon::prelude::*;
 
 use crate::geometry::{transform_point, CanvasTransform, WorldExtent};
+use crate::progress::{Cancelled, Progress};
 use crate::project::LayerAdjustment;
 use crate::warp::{self, MapLayer, RenderParams};
+
+/// Progress stages: rendering the layers, then registering the pairs.
+const PREPARE_STAGE: &str = "Preparing layers";
+const MATCH_STAGE: &str = "Matching overlapping photos";
 
 /// Working resolution cap for registration (finest pyramid level).
 pub const ALIGN_MAX_CANVAS_DIM: u32 = 1536;
@@ -745,23 +750,30 @@ fn connected_to(layers: usize, anchor: usize, constraints: &[PairConstraint]) ->
 /// Renders each layer separately onto the layers' common canvas (at most
 /// [`ALIGN_MAX_CANVAS_DIM`] pixels) so they can be compared pixel for pixel.
 /// Layers are rendered at full opacity regardless of their display opacity.
-pub fn prepare(layers: &[MapLayer<'_>], anchor: usize, pixels_per_meter: f64) -> Option<AlignInput> {
+/// Returns `Ok(None)` without enabled layers.
+pub fn prepare(
+    layers: &[MapLayer],
+    anchor: usize,
+    pixels_per_meter: f64,
+    progress: &Progress,
+) -> Result<Option<AlignInput>, Cancelled> {
     let params = RenderParams { pixels_per_meter, margin_m: 0.0, max_canvas_dim: ALIGN_MAX_CANVAS_DIM };
-    let canvas = warp::map_canvas(layers, &params)?;
+    let Some(canvas) = warp::map_canvas(layers, &params) else { return Ok(None) };
+    progress.begin(PREPARE_STAGE, u64::from(canvas.height) * layers.len() as u64);
     let grays = layers
         .iter()
         .map(|layer| {
             let opaque = MapLayer {
                 adjustment: LayerAdjustment { enabled: true, opacity: 1.0, ..layer.adjustment.clone() },
-                ..*layer
+                ..layer.clone()
             };
-            GrayImage::from_rgba(&warp::render_on(&canvas, &[opaque]))
+            Ok(GrayImage::from_rgba(&warp::render_on(&canvas, &[opaque], progress)?))
         })
-        .collect();
-    Some(AlignInput { layers: grays, canvas, anchor })
+        .collect::<Result<_, Cancelled>>()?;
+    Ok(Some(AlignInput { layers: grays, canvas, anchor }))
 }
 
-/// Everything the background alignment needs, prepared on the UI thread.
+/// Everything the alignment compares: the layers rendered onto one grid.
 pub struct AlignInput {
     pub layers: Vec<GrayImage>,
     pub canvas: CanvasTransform,
@@ -811,7 +823,9 @@ pub struct AlignReport {
 }
 
 /// Registers every overlapping pair and solves for consistent corrections.
-pub fn align(input: &AlignInput) -> AlignReport {
+/// Advances `progress` per registered pair; once it is cancelled, the pairs
+/// not yet started are skipped and `Err(Cancelled)` is returned.
+pub fn align(input: &AlignInput, progress: &Progress) -> Result<AlignReport, Cancelled> {
     let n = input.layers.len();
     let pyramids: Vec<Vec<GrayImage>> = input.layers.par_iter().map(GrayImage::pyramid).collect();
     let candidates: Vec<(usize, usize)> = (0..n)
@@ -821,10 +835,16 @@ pub fn align(input: &AlignInput) -> AlignReport {
 
     let pixels_per_meter = input.canvas.pixels_per_meter;
     let search_radius_px = SEARCH_RADIUS_M * pixels_per_meter;
+    progress.begin(MATCH_STAGE, candidates.len() as u64);
     let fits: Vec<(usize, usize, Result<PairFit, Rejection>)> = candidates
         .par_iter()
-        .map(|&(i, j)| (i, j, register_pair(&pyramids[i], &pyramids[j], search_radius_px)))
-        .collect();
+        .map(|&(i, j)| {
+            progress.check()?;
+            let fit = register_pair(&pyramids[i], &pyramids[j], search_radius_px);
+            progress.advance();
+            Ok((i, j, fit))
+        })
+        .collect::<Result<_, Cancelled>>()?;
 
     let mut pairs = Vec::new();
     let mut constraints = Vec::new();
@@ -838,7 +858,7 @@ pub fn align(input: &AlignInput) -> AlignReport {
     let max_residual_m = MAX_CONSTRAINT_RESIDUAL_PX / pixels_per_meter;
     let (corrections, dropped) = solve_consistent(n, input.anchor, constraints, max_residual_m);
     mark_inconsistent(&mut pairs, &dropped);
-    AlignReport { corrections, pairs, anchor: input.anchor }
+    Ok(AlignReport { corrections, pairs, anchor: input.anchor })
 }
 
 fn pair_outcome(fit: &Result<PairFit, Rejection>) -> PairOutcome {
@@ -969,6 +989,7 @@ mod tests {
         use crate::calibration::calibrate;
         use crate::project::PointRecord;
         use image::Rgba;
+        use std::sync::Arc;
 
         const PX_PER_M: f64 = 10.0;
         let ortho = |u: f64, v: f64| {
@@ -993,12 +1014,13 @@ mod tests {
         let cal_b = calibrate(&points_for(250.0), photo_b.dimensions(), 100.0).unwrap();
         let wrong = LayerAdjustment { offset_x: 1.2, offset_y: -0.4, rotation_deg: 1.5, ..LayerAdjustment::default() };
         let layers = [
-            MapLayer { src: &photo_a, calibration: &cal_a, adjustment: LayerAdjustment::default() },
-            MapLayer { src: &photo_b, calibration: &cal_b, adjustment: wrong.clone() },
+            MapLayer { src: Arc::new(photo_a), calibration: cal_a, adjustment: LayerAdjustment::default() },
+            MapLayer { src: Arc::new(photo_b), calibration: cal_b.clone(), adjustment: wrong.clone() },
         ];
 
-        let input = prepare(&layers, 0, PX_PER_M).unwrap();
-        let report = align(&input);
+        let progress = Progress::new();
+        let input = prepare(&layers, 0, PX_PER_M, &progress).unwrap().unwrap();
+        let report = align(&input, &progress).unwrap();
         assert!(report.pairs.iter().all(|p| p.outcome.is_used()), "{:?}", report.pairs);
         let fixed = warp::corrected_adjustment(layers[1].pivot(), &wrong, &report.corrections[1].unwrap());
         let residual = warp::layer_adjustment_matrix(layers[1].pivot(), &fixed);

@@ -1,6 +1,7 @@
 //! Command-line parsing and the headless `export` / `export-track` subcommands.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use image::RgbaImage;
@@ -8,6 +9,7 @@ use image::RgbaImage;
 use crate::calibration::{self, Calibration};
 use crate::georef;
 use crate::photo;
+use crate::progress::Progress;
 use crate::project::{self, ImageTabRecord, Project};
 use crate::track::{self, ConeKind, TrackLayout};
 use crate::updater::Updater;
@@ -160,12 +162,16 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
         .collect();
 
     let layers: Vec<MapLayer> = tabs
-        .iter()
-        .map(|t| MapLayer { src: &t.image, calibration: &t.calibration, adjustment: t.record.adjustment.clone() })
+        .into_iter()
+        .map(|t| MapLayer {
+            src: Arc::new(t.image),
+            calibration: t.calibration,
+            adjustment: t.record.adjustment.clone(),
+        })
         .collect();
 
     let params = RenderParams::new(&project.settings, warp::EXPORT_MAX_CANVAS_DIM);
-    let mut map = warp::render_map(&layers, &params)
+    let mut map = warp::render_map(&layers, &params, &Progress::new())?
         .context("No enabled, calibrated layers to export (each needs an image and >= 4 points)")?;
     if with_grid {
         warp::draw_grid_overlay(&mut map.image, &map.canvas);

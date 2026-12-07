@@ -2,6 +2,7 @@
 //! calibration and the live birdseye preview.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::TextureHandle;
 use image::metadata::Orientation;
@@ -16,6 +17,7 @@ use super::viewport::ImageViewport;
 use super::RenderSettings;
 use crate::calibration::{self, Calibration, CalibrationError};
 use crate::photo;
+use crate::progress::Progress;
 use crate::project::{self, ImageTabRecord, LayerAdjustment, PixelFrame, PointRecord};
 use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
 
@@ -25,7 +27,8 @@ const TITLE_ELLIPSIS: &str = "…";
 const NO_IMAGE_HINT: &str = "Load an image to begin.";
 
 pub struct LoadedImage {
-    pub pixels: RgbaImage,
+    /// Shared with background renders, which may outlive a photo change.
+    pub pixels: Arc<RgbaImage>,
     pub texture: TextureHandle,
 }
 
@@ -177,7 +180,7 @@ impl ImageTab {
     fn attach_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<Orientation> {
         let photo::Photo { pixels, orientation } = photo::load(path)?;
         let texture = assets::upload_rgba(ctx, format!("src_image_{}", self.id), &pixels);
-        self.image = Some(LoadedImage { pixels, texture });
+        self.image = Some(LoadedImage { pixels: Arc::new(pixels), texture });
         self.image_path = Some(path.to_path_buf());
         Ok(orientation)
     }
@@ -292,18 +295,25 @@ impl ImageTab {
     }
 
     /// This tab as a merge layer, if it is calibrated.
-    pub fn map_layer(&self) -> Option<MapLayer<'_>> {
+    pub fn map_layer(&self) -> Option<MapLayer> {
         Some(MapLayer {
-            src: &self.image.as_ref()?.pixels,
-            calibration: self.calibration.as_ref()?,
+            src: Arc::clone(&self.image.as_ref()?.pixels),
+            calibration: self.calibration.clone()?,
             adjustment: self.adjustment.clone(),
         })
     }
 
     /// Renders this tab alone, ignoring its merge adjustment.
     pub fn render(&self, settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
-        let layer = MapLayer { adjustment: LayerAdjustment::default(), ..self.map_layer()? };
-        warp::render_map(&[layer], &RenderParams::new(settings, max_canvas_dim))
+        let layer = self.birdseye_layer()?;
+        let progress = Progress::new();
+        warp::render_map(&[layer], &RenderParams::new(settings, max_canvas_dim), &progress).ok()?
+    }
+
+    /// This tab alone, as its birdseye view shows it: without its merge
+    /// adjustment. `None` unless calibrated.
+    pub fn birdseye_layer(&self) -> Option<MapLayer> {
+        Some(MapLayer { adjustment: LayerAdjustment::default(), ..self.map_layer()? })
     }
 
     /// Fixes the alignment pivot at the current extent centre once the layer

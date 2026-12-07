@@ -3,7 +3,10 @@
 //! Every output pixel is inverse-mapped (canvas -> global world -> layer-local
 //! world -> source image) and bilinearly sampled; layers are blended with the
 //! "over" operator in tab order. Rendering is parallelised over rows with rayon
-//! so the live preview keeps up while points are being dragged.
+//! so the live preview keeps up while points are being dragged; it reports
+//! its progress per row and can be cancelled between rows.
+
+use std::sync::Arc;
 
 use image::{Rgba, RgbaImage};
 use nalgebra::Matrix3;
@@ -11,7 +14,11 @@ use rayon::prelude::*;
 
 use crate::calibration::Calibration;
 use crate::geometry::{grid_multiples, grid_step, transform_point, CanvasTransform, ForwardProjection, WorldExtent};
+use crate::progress::{Cancelled, Progress};
 use crate::project::{LayerAdjustment, RenderSettings};
+
+/// Progress stage of [`render_map`].
+const RENDER_STAGE: &str = "Rendering";
 
 /// Canvas size cap for interactive previews (keeps re-rendering responsive).
 pub const PREVIEW_MAX_CANVAS_DIM: u32 = 3000;
@@ -45,14 +52,17 @@ impl RenderParams {
     }
 }
 
-/// One calibrated image placed on the shared world canvas.
-pub struct MapLayer<'a> {
-    pub src: &'a RgbaImage,
-    pub calibration: &'a Calibration,
+/// One calibrated image placed on the shared world canvas. It owns (a
+/// shared handle to) everything it needs, so it can be rendered on a worker
+/// thread while the session goes on changing.
+#[derive(Debug, Clone)]
+pub struct MapLayer {
+    pub src: Arc<RgbaImage>,
+    pub calibration: Calibration,
     pub adjustment: LayerAdjustment,
 }
 
-impl MapLayer<'_> {
+impl MapLayer {
     /// The stored pivot, or the extent centre for layers without one.
     pub fn pivot(&self) -> (f64, f64) {
         self.adjustment.pivot_or(self.calibration.image_extent.center())
@@ -143,15 +153,22 @@ impl LayerSampler<'_> {
 }
 
 /// Renders all enabled layers onto one canvas covering their adjusted extents
-/// plus `params.margin_m`. Returns `None` when no layer is enabled.
-pub fn render_map(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<RenderedMap> {
-    let canvas = map_canvas(layers, params)?;
-    Some(RenderedMap { image: render_on(&canvas, layers), canvas })
+/// plus `params.margin_m`, as one progress stage. Returns `Ok(None)` when no
+/// layer is enabled.
+pub fn render_map(
+    layers: &[MapLayer],
+    params: &RenderParams,
+    progress: &Progress,
+) -> Result<Option<RenderedMap>, Cancelled> {
+    let Some(canvas) = map_canvas(layers, params) else { return Ok(None) };
+    progress.begin(RENDER_STAGE, u64::from(canvas.height));
+    let image = render_on(&canvas, layers, progress)?;
+    Ok(Some(RenderedMap { image, canvas }))
 }
 
 /// The canvas [`render_map`] would use: the enabled layers' adjusted
 /// extents plus the margin. `None` when no layer is enabled.
-pub fn map_canvas(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<CanvasTransform> {
+pub fn map_canvas(layers: &[MapLayer], params: &RenderParams) -> Option<CanvasTransform> {
     let content_extent = layers
         .iter()
         .filter(|l| l.adjustment.enabled)
@@ -162,7 +179,11 @@ pub fn map_canvas(layers: &[MapLayer<'_>], params: &RenderParams) -> Option<Canv
 
 /// Renders the enabled layers onto a given canvas (which need not cover
 /// them all), e.g. several layers separately onto one shared grid.
-pub fn render_on(canvas: &CanvasTransform, layers: &[MapLayer<'_>]) -> RgbaImage {
+///
+/// Advances `progress` by one unit per canvas row; the caller begins the
+/// stage, so several renders can make up one. Once `progress` is cancelled,
+/// the remaining rows are skipped and `Err(Cancelled)` is returned.
+pub fn render_on(canvas: &CanvasTransform, layers: &[MapLayer], progress: &Progress) -> Result<RgbaImage, Cancelled> {
     let canvas_to_world = canvas.canvas_to_world_matrix();
     let samplers: Vec<LayerSampler> = layers
         .iter()
@@ -171,7 +192,7 @@ pub fn render_on(canvas: &CanvasTransform, layers: &[MapLayer<'_>]) -> RgbaImage
             let world_to_local =
                 l.adjustment_matrix().try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
             LayerSampler {
-                src: l.src,
+                src: &l.src,
                 canvas_to_local: world_to_local * canvas_to_world,
                 local_extent: l.calibration.image_extent,
                 local_to_img: l.calibration.world_to_img,
@@ -183,13 +204,18 @@ pub fn render_on(canvas: &CanvasTransform, layers: &[MapLayer<'_>]) -> RgbaImage
     let mut image = RgbaImage::new(canvas.width, canvas.height);
     let row_len = canvas.width as usize * RGBA_CHANNELS;
     image.par_chunks_mut(row_len).enumerate().for_each(|(cy, row)| {
+        if progress.is_cancelled() {
+            return;
+        }
         let (pixels, _) = row.as_chunks_mut::<RGBA_CHANNELS>();
         for (cx, pixel) in pixels.iter_mut().enumerate() {
             let canvas_px = (cx as f64 + 0.5, cy as f64 + 0.5);
             *pixel = composite_pixel(&samplers, canvas_px).0;
         }
+        progress.advance();
     });
-    image
+    progress.check()?;
+    Ok(image)
 }
 
 /// Blends every layer's sample at one canvas pixel, back to front.
@@ -409,16 +435,37 @@ mod tests {
             |u: f64, v: f64| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: -v };
         let points = [point(0.0, 0.0), point(19.0, 0.0), point(19.0, 9.0), point(0.0, 9.0)];
         let calibration = calibrate(&points, src.dimensions(), NO_RANGE_LIMIT).unwrap();
-        let layer = MapLayer { src: &src, calibration: &calibration, adjustment: LayerAdjustment::default() };
+        let layer = MapLayer {
+            src: Arc::new(src.clone()),
+            calibration: calibration.clone(),
+            adjustment: LayerAdjustment::default(),
+        };
         let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };
 
-        let map = render_map(&[layer], &params).unwrap();
+        let map = render_map(&[layer], &params, &Progress::new()).unwrap().unwrap();
         assert_eq!((map.canvas.width, map.canvas.height), (20, 10));
         // Pixel centres map onto pixel centres, so samples are exact copies,
         // including the last row and column.
         assert_eq!(map.image.get_pixel(5, 5).0, src.get_pixel(5, 5).0);
         assert_eq!(map.image.get_pixel(19, 9).0, src.get_pixel(19, 9).0);
         assert_eq!(map.image.get_pixel(0, 0).0, src.get_pixel(0, 0).0);
+    }
+
+    #[test]
+    fn a_cancelled_render_returns_no_image() {
+        let progress = Progress::new();
+        progress.cancel();
+        let canvas = CanvasTransform::fit(extent(), 1.0, 100);
+        assert!(matches!(render_on(&canvas, &[], &progress), Err(Cancelled)));
+    }
+
+    #[test]
+    fn rendering_reports_one_unit_per_row() {
+        let progress = Progress::new();
+        let canvas = CanvasTransform::fit(extent(), 1.0, 100);
+        progress.begin(RENDER_STAGE, u64::from(canvas.height));
+        render_on(&canvas, &[], &progress).unwrap();
+        assert_eq!(progress.fraction(), Some(1.0));
     }
 
     #[test]
@@ -463,10 +510,14 @@ mod tests {
         let src = RgbaImage::from_pixel(640, 480, Rgba([200, 100, 50, 255]));
         let range = 2.0;
         let calibration = calibrate(&points, src.dimensions(), range).unwrap();
-        let layer = MapLayer { src: &src, calibration: &calibration, adjustment: LayerAdjustment::default() };
+        let layer = MapLayer {
+            src: Arc::new(src.clone()),
+            calibration: calibration.clone(),
+            adjustment: LayerAdjustment::default(),
+        };
         let params = RenderParams { pixels_per_meter: 20.0, margin_m: 10.0, max_canvas_dim: 2000 };
 
-        let map = render_map(&[layer], &params).unwrap();
+        let map = render_map(&[layer], &params, &Progress::new()).unwrap().unwrap();
         let allowed = calibration.image_extent;
         let painted_outside = map
             .image
@@ -487,8 +538,8 @@ mod tests {
             .collect();
         let calibration = calibrate(&points, src.dimensions(), NO_RANGE_LIMIT).unwrap();
         let adjustment = LayerAdjustment { enabled: false, ..LayerAdjustment::default() };
-        let layer = MapLayer { src: &src, calibration: &calibration, adjustment };
+        let layer = MapLayer { src: Arc::new(src), calibration, adjustment };
         let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };
-        assert!(render_map(&[layer], &params).is_none());
+        assert!(render_map(&[layer], &params, &Progress::new()).unwrap().is_none());
     }
 }

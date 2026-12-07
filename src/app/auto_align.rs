@@ -1,10 +1,10 @@
 //! Running automatic layer alignment in the background and applying it.
 
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use super::image_tab::ImageTab;
 use super::status::Status;
+use super::task::Task;
 use super::units;
 use super::HomoKuzelApp;
 use nalgebra::Matrix3;
@@ -15,13 +15,7 @@ use crate::project::LayerAdjustment;
 use crate::warp::{self, MapLayer};
 
 const PERCENT: f64 = 100.0;
-
-/// An alignment computing on a worker thread.
-pub struct PendingAlignment {
-    receiver: Receiver<AlignReport>,
-    /// Each aligned layer as the aligner saw it, in the order given to it.
-    layers: Vec<LayerSnapshot>,
-}
+const TASK_NAME: &str = "Auto-align";
 
 /// Everything about one layer that an alignment result depends on. A result
 /// is only valid for layers that still match their snapshot exactly; tabs
@@ -36,7 +30,7 @@ struct LayerSnapshot {
 }
 
 impl LayerSnapshot {
-    fn new(tab_id: usize, layer: &MapLayer<'_>) -> Self {
+    fn new(tab_id: usize, layer: &MapLayer) -> Self {
         Self {
             tab_id,
             img_to_world: layer.calibration.fit.h_img_to_world,
@@ -52,21 +46,9 @@ impl LayerSnapshot {
 }
 
 impl HomoKuzelApp {
-    pub(super) fn auto_align_running(&self) -> bool {
-        self.pending_alignment.is_some()
-    }
-
-    /// Abandons a running alignment; its result will never be applied.
-    pub(super) fn cancel_auto_align(&mut self) {
-        self.pending_alignment = None;
-    }
-
-    /// Prepares the enabled, calibrated layers and starts registering them.
+    /// Starts registering the enabled, calibrated layers in the background.
     /// The selected layer stays fixed (if it takes part; else the first one).
-    pub(super) fn start_auto_align(&mut self) {
-        if self.auto_align_running() {
-            return;
-        }
+    pub(super) fn start_auto_align(&mut self, ctx: &egui::Context) {
         let (tab_indices, layers): (Vec<usize>, Vec<_>) = self
             .tabs
             .iter()
@@ -79,41 +61,25 @@ impl HomoKuzelApp {
             return;
         }
         let anchor = tab_indices.iter().position(|&i| i == self.merged.selected_layer).unwrap_or(0);
-        let Some(input) = align::prepare(&layers, anchor, self.settings.pixels_per_meter) else {
-            // Only without enabled layers, which were filtered for above.
-            self.status = Status::warning("Auto-align found no enabled layers to compare.");
-            return;
-        };
-
-        let snapshots =
+        let snapshots: Vec<LayerSnapshot> =
             tab_indices.iter().zip(&layers).map(|(&i, layer)| LayerSnapshot::new(self.tabs[i].id, layer)).collect();
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            // The receiver is gone if the run was cancelled; nothing to do then.
-            let _ = sender.send(align::align(&input));
-        });
-        self.pending_alignment = Some(PendingAlignment { receiver, layers: snapshots });
+        let pixels_per_meter = self.settings.pixels_per_meter;
+        let work = move |progress: &_| match align::prepare(&layers, anchor, pixels_per_meter, progress)? {
+            Some(input) => align::align(&input, progress).map(Some),
+            None => Ok(None),
+        };
+        self.start_task(Task::spawn(ctx, TASK_NAME, snapshots, work, Self::finish_auto_align));
         let fixed = &self.tabs[tab_indices[anchor]].name;
         self.status = Status::info(format!("Auto-aligning… (\"{fixed}\" stays fixed)"));
     }
 
-    /// Applies a finished alignment; call once per frame.
-    pub(super) fn poll_auto_align(&mut self, ctx: &egui::Context) {
-        let Some(pending) = &self.pending_alignment else { return };
-        let report = match pending.receiver.try_recv() {
-            Ok(report) => report,
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint();
-                return;
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.pending_alignment = None;
-                self.status = Status::error("Auto-align stopped unexpectedly.");
-                return;
-            }
+    fn finish_auto_align(&mut self, ctx: &egui::Context, layers: Vec<LayerSnapshot>, report: Option<AlignReport>) {
+        let Some(report) = report else {
+            // Only without enabled layers, which were filtered for above.
+            self.status = Status::warning("Auto-align found no enabled layers to compare.");
+            return;
         };
-        let pending = self.pending_alignment.take().expect("checked above");
-        let summary = self.apply_alignment(&pending.layers, &report);
+        let summary = self.apply_alignment(&layers, &report);
         // Re-render now, so the merged map's own summary doesn't replace this one.
         self.recompute_dirty(ctx);
         self.status = summary;
@@ -247,8 +213,9 @@ mod tests {
     use crate::app::image_tab::LoadedImage;
     use crate::app::preferences::Preferences;
     use crate::app::status::StatusKind;
-    use crate::app::{assets, ActiveTab};
+    use crate::app::{assets, Action, ActiveTab};
     use image::{Rgba, RgbaImage};
+    use std::sync::Arc;
 
     const IMAGE_SIZE: u32 = 64;
     const SHIFT_M: f64 = 0.5;
@@ -263,7 +230,7 @@ mod tests {
         let pixels = RgbaImage::from_pixel(IMAGE_SIZE, IMAGE_SIZE, Rgba([128, 128, 128, 255]));
         for tab in &mut app.tabs {
             let texture = assets::upload_rgba(&ctx, format!("test_{}", tab.id), &pixels);
-            tab.image = Some(LoadedImage { pixels: pixels.clone(), texture });
+            tab.image = Some(LoadedImage { pixels: Arc::new(pixels.clone()), texture });
             let size = f64::from(IMAGE_SIZE);
             for (u, v) in [(0.0, 0.0), (size, 0.0), (size, size), (0.0, size)] {
                 tab.add_point((u, v), (u / 100.0, -v / 100.0));
@@ -324,19 +291,31 @@ mod tests {
     }
 
     #[test]
-    fn loading_a_project_cancels_a_running_alignment() {
+    fn alignment_runs_in_the_background_and_reports_when_done() {
         let ctx = egui::Context::default();
         let mut app = app_with_calibrated_tabs(2);
         app.select(ActiveTab::Merge);
-        app.start_auto_align();
-        assert!(app.auto_align_running());
+        app.request(&ctx, Action::AutoAlign);
+        assert!(app.is_busy());
 
-        let path = std::env::temp_dir().join(format!("homokuzel_auto_align_{}.json", std::process::id()));
-        std::fs::write(&path, r#"{ "tabs": [ { "name": "a" }, { "name": "b" } ] }"#).unwrap();
-        let loaded = app.load_project(&ctx, &path);
-        std::fs::remove_file(&path).unwrap();
-        loaded.unwrap();
-        assert!(!app.auto_align_running());
+        app.finish_task(&ctx);
+        assert!(!app.is_busy());
+        // Uniform grey photos have nothing to match on.
+        assert!(app.status.text.starts_with("Auto-align moved nothing"), "{}", app.status.text);
+    }
+
+    #[test]
+    fn no_other_task_starts_until_the_alignment_is_cancelled() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_calibrated_tabs(2);
+        app.request(&ctx, Action::AutoAlign);
+        assert!(!app.may_start(&Action::LoadProject));
+        assert_eq!(app.status.kind, StatusKind::Warning);
+        assert!(app.may_start(&Action::Undo), "editing goes on");
+
+        app.request(&ctx, Action::CancelTask);
+        assert!(!app.is_busy());
+        assert!(app.may_start(&Action::LoadProject));
     }
 
     fn report(outcomes: &[(usize, usize, PairOutcome)], corrections: Vec<Option<Matrix3<f64>>>) -> AlignReport {

@@ -79,8 +79,11 @@ impl HomoKuzelApp {
     }
 
     /// Carries out `action`, first asking for confirmation if it would
-    /// discard work.
+    /// discard work. Refused while it would have to wait for a running task.
     pub(super) fn request(&mut self, ctx: &egui::Context, action: Action) {
+        if !self.may_start(&action) {
+            return;
+        }
         match self.confirmation_for(&action) {
             Some(confirmation) => self.confirmation = Some(confirmation),
             None => self.perform(ctx, action),

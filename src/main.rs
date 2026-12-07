@@ -9,6 +9,7 @@ mod geometry;
 mod georef;
 mod homography;
 mod photo;
+mod progress;
 mod project;
 mod track;
 mod updater;

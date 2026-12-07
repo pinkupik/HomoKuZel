@@ -15,6 +15,7 @@ mod file_ops;
 mod history;
 mod image_tab;
 mod image_view;
+mod job;
 mod map_preview;
 mod merge_view;
 mod overlay;
@@ -22,6 +23,7 @@ mod preferences;
 mod session;
 mod shortcuts;
 mod status;
+mod task;
 mod theme;
 mod toolbar;
 mod track_editor;
@@ -82,9 +84,28 @@ pub enum Action {
     ExportTrack,
     ClearTrack,
     AutoAlign,
+    /// Abandon the running background task.
+    CancelTask,
     Undo,
     Redo,
     Quit,
+}
+
+impl Action {
+    /// Whether the action runs as a background [`task::Task`] (possibly
+    /// after a dialog), of which only one may run at a time.
+    fn starts_task(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenImage
+                | Self::OpenFile(_)
+                | Self::OpenImages(_)
+                | Self::AddImageTab
+                | Self::LoadProject
+                | Self::Export
+                | Self::AutoAlign
+        )
+    }
 }
 
 pub struct HomoKuzelApp {
@@ -99,7 +120,8 @@ pub struct HomoKuzelApp {
     /// Undo for layer alignment; one entry per tab, so it is reset whenever
     /// the set of tabs changes.
     alignment_history: History<Vec<LayerAdjustment>>,
-    pending_alignment: Option<auto_align::PendingAlignment>,
+    /// The heavy operation running in the background, if any.
+    task: Option<task::Task>,
     auto_update: AutoUpdate,
     /// Whether this build can update itself (offers the setting).
     can_auto_update: bool,
@@ -136,7 +158,7 @@ impl HomoKuzelApp {
             merged: MergedMap::default(),
             track: TrackEditor::default(),
             alignment_history: History::new(Vec::new()),
-            pending_alignment: None,
+            task: None,
             auto_update: AutoUpdate::default(),
             can_auto_update: Updater::for_this_build().is_some(),
             project_path: None,
@@ -241,7 +263,8 @@ impl HomoKuzelApp {
             Action::ImportTrack => self.import_track_dialog(),
             Action::ExportTrack => self.export_track_dialog(),
             Action::ClearTrack => self.track.clear(),
-            Action::AutoAlign => self.start_auto_align(),
+            Action::AutoAlign => self.start_auto_align(ctx),
+            Action::CancelTask => self.cancel_task(),
             Action::Undo => self.undo_redo(UndoDirection::Undo),
             Action::Redo => self.undo_redo(UndoDirection::Redo),
             Action::Quit => self.quit(ctx),
@@ -343,7 +366,7 @@ impl HomoKuzelApp {
                 merge_view::mode_selector(ui, &mut self.merged.mode);
                 match self.merged.mode {
                     MergeMode::Align => {
-                        let action = merge_view::auto_align_button(ui, self.auto_align_running());
+                        let action = merge_view::auto_align_button(ui, self.is_busy());
                         if merge_view::layer_controls(ui, &mut self.tabs, &mut self.merged.selected_layer) {
                             self.merged.dirty = true;
                         }
@@ -388,7 +411,7 @@ impl eframe::App for HomoKuzelApp {
             self.request(&ctx, action);
         }
         self.confirmation_ui(&ctx);
-        self.poll_auto_align(&ctx);
+        self.poll_task(&ctx);
         self.poll_auto_update();
 
         self.observe_edits(&ctx);
