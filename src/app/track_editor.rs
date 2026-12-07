@@ -394,7 +394,7 @@ impl TrackEditor {
                 if let Some(car) = &mut self.layout.car {
                     // Aiming needs a direction; ignore the pointer sitting on the car.
                     if track::distance(target, car.position) > MIN_AIM_DISTANCE_M {
-                        car.heading_rad = (target[1] - car.position[1]).atan2(target[0] - car.position[0]);
+                        car.heading_deg = (target[1] - car.position[1]).atan2(target[0] - car.position[0]).to_degrees();
                     }
                 }
             }
@@ -457,8 +457,8 @@ impl TrackEditor {
 
     /// Moves the car, keeping its heading (heading 0 when first placed).
     fn place_car(&mut self, position: Point) {
-        let heading_rad = self.layout.car.map_or(0.0, |car| car.heading_rad);
-        self.layout.car = Some(Pose { position, heading_rad });
+        let heading_deg = self.layout.car.map_or(0.0, |car| car.heading_deg);
+        self.layout.car = Some(Pose { position, heading_deg });
     }
 
     fn draw(&self, ui: &egui::Ui, view: &WorldView<'_>) {
@@ -506,7 +506,7 @@ impl TrackEditor {
         }
 
         if let Some(car) = self.layout.car {
-            draw_car(&painter, screen(car.position), car.heading_rad);
+            draw_car(&painter, screen(car.position), car);
         }
     }
 
@@ -596,11 +596,8 @@ impl TrackEditor {
             ui.add(egui::DragValue::new(&mut car.position[1]).speed(POSITION_DRAG_SPEED));
             ui.end_row();
             ui.label("Heading (°):");
-            let mut degrees = car.heading_rad.to_degrees();
-            let heading = egui::DragValue::new(&mut degrees).speed(HEADING_DRAG_SPEED_DEG);
-            if ui.add(heading).on_hover_text("Counter-clockwise from +X; exported in radians").changed() {
-                car.heading_rad = degrees.to_radians();
-            }
+            let heading = egui::DragValue::new(&mut car.heading_deg).speed(HEADING_DRAG_SPEED_DEG);
+            ui.add(heading).on_hover_text("Counter-clockwise from +X; exported in degrees, as BROS reads it");
             ui.end_row();
         });
     }
@@ -658,9 +655,10 @@ fn draw_measurement(painter: &egui::Painter, from: Pos2, to: Pos2, a: Point, b: 
 }
 
 /// An arrowhead at the car position pointing along its heading. World +Y is
-/// screen up, so the screen angle is the negated heading.
-fn draw_car(painter: &egui::Painter, center: Pos2, heading_rad: f64) {
-    let forward = Vec2::angled(-heading_rad as f32);
+/// screen up, so the screen direction has Y negated.
+fn draw_car(painter: &egui::Painter, center: Pos2, car: Pose) {
+    let [x, y] = car.forward();
+    let forward = Vec2::new(x as f32, -y as f32);
     let side = forward.rot90();
     let tip = center + forward * CAR_LENGTH_PX;
     let left = center + side * CAR_HALF_WIDTH_PX;
@@ -762,7 +760,7 @@ mod tests {
     #[test]
     fn export_can_be_relative_to_the_car() {
         let mut editor = TrackEditor::default();
-        editor.layout.car = Some(Pose { position: [10.0, 0.0], heading_rad: 0.0 });
+        editor.layout.car = Some(Pose { position: [10.0, 0.0], heading_deg: 0.0 });
         editor.layout.cones.push(cone(12.0));
         assert_eq!(editor.export_layout().cones[0].position, [12.0, 0.0]);
         editor.export_relative_to_car = true;

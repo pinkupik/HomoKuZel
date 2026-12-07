@@ -2,8 +2,8 @@
 //! start/finish lines) and its simulator JSON format.
 //!
 //! All positions are global world metres in the merged-map frame: +X right,
-//! +Y up, headings counter-clockwise from +X in radians. That matches the
-//! simulator format (a car at the origin with heading 0 faces +X, with blue
+//! +Y up, headings counter-clockwise from +X in degrees. That matches the
+//! simulator format (BROS reads `car_heading` in degrees) (a car at the origin with heading 0 faces +X, with blue
 //! cones on its left at +Y and yellow cones on its right at -Y).
 
 use std::path::Path;
@@ -50,8 +50,16 @@ pub struct Cone {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Pose {
     pub position: Point,
-    /// Counter-clockwise from +X, radians.
-    pub heading_rad: f64,
+    /// Counter-clockwise from +X, degrees (the unit of the map file).
+    pub heading_deg: f64,
+}
+
+impl Pose {
+    /// Unit vector the car faces.
+    pub fn forward(&self) -> Point {
+        let (sin, cos) = self.heading_deg.to_radians().sin_cos();
+        [cos, sin]
+    }
 }
 
 /// A line segment given by its two end points.
@@ -205,7 +213,7 @@ impl TrackLayout {
     /// unplaced car is treated as already being at the origin.
     pub fn relative_to_car(&self) -> Self {
         let car = self.car.unwrap_or_default();
-        let to_car = |p: Point| rotate(sub(p, car.position), -car.heading_rad);
+        let to_car = |p: Point| rotate(sub(p, car.position), -car.heading_deg.to_radians());
         Self {
             cones: self.cones.iter().map(|c| Cone { kind: c.kind, position: to_car(c.position) }).collect(),
             car: self.car.map(|_| Pose::default()),
@@ -234,7 +242,7 @@ pub fn order_boundary(points: &[Point], car: Pose) -> Vec<usize> {
 
     let offset = tour.iter().position(|&i| i == start).expect("tour visits every point");
     tour.rotate_left(offset);
-    let heading = [car.heading_rad.cos(), car.heading_rad.sin()];
+    let heading = car.forward();
     let along = |i: usize| {
         let d = sub(points[i], points[start]);
         d[0] * heading[0] + d[1] * heading[1]
@@ -317,7 +325,7 @@ pub struct SimulatorMap {
     /// maps always have it (see [`SimulatorMap::for_export`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub car_position: Option<Point>,
-    /// Radians, counter-clockwise from +X.
+    /// Degrees, counter-clockwise from +X.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub car_heading: Option<f64>,
     pub yellow_cones: Vec<Point>,
@@ -338,7 +346,7 @@ impl SimulatorMap {
         let mut map = Self::from(layout);
         let default_car = Pose::default();
         map.car_position.get_or_insert(default_car.position);
-        map.car_heading.get_or_insert(default_car.heading_rad);
+        map.car_heading.get_or_insert(default_car.heading_deg);
         map
     }
 
@@ -365,7 +373,7 @@ impl From<&TrackLayout> for SimulatorMap {
     fn from(layout: &TrackLayout) -> Self {
         let mut map = Self {
             car_position: layout.car.map(|c| c.position),
-            car_heading: layout.car.map(|c| c.heading_rad),
+            car_heading: layout.car.map(|c| c.heading_deg),
             extra: layout.extra.clone(),
             start_line: layout.start_line.map(Vec::from).unwrap_or_default(),
             finish_line: layout.finish_line.map(Vec::from).unwrap_or_default(),
@@ -410,7 +418,7 @@ impl TrackLayout {
             .collect();
         let layout = Self {
             cones,
-            car: map.car_position.map(|position| Pose { position, heading_rad: map.car_heading.unwrap_or_default() }),
+            car: map.car_position.map(|position| Pose { position, heading_deg: map.car_heading.unwrap_or_default() }),
             start_line,
             finish_line,
             extra: map.extra,
@@ -544,7 +552,7 @@ mod tests {
                 Cone { kind: ConeKind::Blue, position: [10.0, 21.0] }, // 1 m left of the car
                 Cone { kind: ConeKind::Yellow, position: [10.0, 22.0] }, // 2 m ahead
             ],
-            car: Some(Pose { position: [11.0, 20.0], heading_rad: std::f64::consts::FRAC_PI_2 }),
+            car: Some(Pose { position: [11.0, 20.0], heading_deg: 90.0 }),
             start_line: Some([[11.0, 25.0], [12.0, 25.0]]),
             finish_line: None,
             extra: JsonFields::new(),
@@ -556,6 +564,19 @@ mod tests {
         assert!(close(local.cones[0].position, [1.0, 1.0]), "{:?}", local.cones[0].position);
         let start = local.start_line.unwrap();
         assert!(close(start[0], [5.0, 0.0]) && close(start[1], [5.0, -1.0]), "{start:?}");
+    }
+
+    #[test]
+    fn car_heading_is_stored_in_degrees() {
+        let map: SimulatorMap =
+            serde_json::from_str(r#"{"car_position": [1.0, 2.0], "car_heading": -90.0, "blue_cones": [[3.0, 0.0]]}"#)
+                .unwrap();
+        let layout = TrackLayout::from_map(map).layout;
+        assert_eq!(layout.car.map(|c| c.heading_deg), Some(-90.0));
+        // Facing -Y, a cone 2 m further down in Y and 2 m along +X is 2 m ahead and 2 m to the left.
+        assert!(close(layout.relative_to_car().cones[0].position, [2.0, 2.0]));
+        let json = serde_json::to_value(SimulatorMap::for_export(&layout)).unwrap();
+        assert_eq!(json["car_heading"], -90.0);
     }
 
     fn loop_length(points: &[Point], order: &[usize]) -> f64 {
@@ -574,7 +595,7 @@ mod tests {
             .collect();
         let shuffled_order = [7, 19, 0, 13, 4, 22, 9, 1, 16, 11, 3, 20, 6, 14, 23, 2, 18, 8, 12, 5, 21, 15, 10, 17];
         let shuffled: Vec<Point> = shuffled_order.iter().map(|&k| ring[k]).collect();
-        let car = Pose { position: [10.5, 0.0], heading_rad: std::f64::consts::FRAC_PI_2 };
+        let car = Pose { position: [10.5, 0.0], heading_deg: 90.0 };
 
         let order = order_boundary(&shuffled, car);
         let visited: Vec<usize> = order.iter().map(|&i| shuffled_order[i]).collect();

@@ -13,6 +13,15 @@ pub const DEFAULT_PIXELS_PER_METER: f64 = 25.0;
 pub const DEFAULT_MARGIN_M: f64 = 4.0;
 /// How far beyond its reference points a photo is rendered by default.
 pub const DEFAULT_MAX_RANGE_M: f64 = 100.0;
+/// Format written by this build. Version 2 stores `track.car_heading` in
+/// degrees, the unit BROS reads.
+pub const PROJECT_FORMAT_VERSION: u32 = 2;
+/// Files without a `format_version`: `track.car_heading` is in radians.
+const RADIAN_HEADING_FORMAT_VERSION: u32 = 1;
+
+fn unversioned_format() -> u32 {
+    RADIAN_HEADING_FORMAT_VERSION
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PointRecord {
@@ -126,8 +135,11 @@ impl Default for RenderSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// See [`PROJECT_FORMAT_VERSION`]; loaded projects are migrated to it.
+    #[serde(default = "unversioned_format")]
+    pub format_version: u32,
     #[serde(default)]
     pub tabs: Vec<ImageTabRecord>,
     /// Stored as top-level `pixels_per_meter`, `margin_m`, `max_range_m`.
@@ -142,6 +154,19 @@ pub struct Project {
     pub image_path: Option<PathBuf>,
     #[serde(default, skip_serializing)]
     pub points: Option<Vec<PointRecord>>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            format_version: PROJECT_FORMAT_VERSION,
+            tabs: Vec::new(),
+            settings: RenderSettings::default(),
+            track: SimulatorMap::default(),
+            image_path: None,
+            points: None,
+        }
+    }
 }
 
 impl Project {
@@ -185,7 +210,15 @@ impl Project {
                 });
             }
         }
+        project.migrate_to_current_format();
         Ok(project)
+    }
+
+    fn migrate_to_current_format(&mut self) {
+        if self.format_version <= RADIAN_HEADING_FORMAT_VERSION {
+            self.track.car_heading = self.track.car_heading.map(f64::to_degrees);
+        }
+        self.format_version = PROJECT_FORMAT_VERSION;
     }
 }
 
@@ -299,6 +332,23 @@ mod tests {
         assert!(json.contains("\"max_range_m\"") && !json.contains("\"points\": null"), "{json}");
         assert_eq!(loaded.tabs[0].adjustment.rotation_deg, 120.0);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file must be renamed away");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unversioned_project_heading_is_migrated_from_radians_to_degrees() {
+        let dir = temp_dir("heading");
+        let file = dir.join("old.json");
+        let old_track = r#"{"car_position": [1.0, 2.0], "car_heading": -1.5707963267948966}"#;
+        std::fs::write(&file, format!(r#"{{"tabs": [], "track": {old_track}}}"#)).unwrap();
+
+        let project = Project::load(&file).unwrap();
+        assert_eq!(project.format_version, PROJECT_FORMAT_VERSION);
+        assert!((project.track.car_heading.unwrap() + 90.0).abs() < 1e-9, "{:?}", project.track.car_heading);
+
+        project.save(&file).unwrap();
+        let reloaded = Project::load(&file).unwrap();
+        assert_eq!(reloaded.track.car_heading, project.track.car_heading, "a saved project is not migrated again");
         std::fs::remove_dir_all(dir).ok();
     }
 
