@@ -1,16 +1,22 @@
 //! Renders calibrated images onto a metric top-down canvas.
 //!
 //! Every output pixel is inverse-mapped (canvas -> global world -> layer-local
-//! world -> source image) and bilinearly sampled; layers are blended with the
-//! "over" operator in tab order. Rendering is parallelised over rows with rayon
-//! so the live preview keeps up while points are being dragged.
+//! world -> source image) and bilinearly sampled. Where layers overlap, each
+//! pixel shows mostly the layer with the finest ground resolution there, and
+//! every layer fades out towards the edge of the ground it covers, so seams
+//! blend instead of cutting hard. The result does not depend on tab order.
+//! Rendering is parallelised over rows with rayon so the live preview keeps up
+//! while points are being dragged.
 
 use image::{Rgba, RgbaImage};
-use nalgebra::Matrix3;
+use nalgebra::{Matrix2, Matrix3};
 use rayon::prelude::*;
 
-use crate::calibration::Calibration;
-use crate::geometry::{grid_multiples, grid_step, transform_point, CanvasTransform, ForwardProjection, WorldExtent};
+use crate::calibration::{visible_ground_outline, Calibration};
+use crate::geometry::{
+    grid_multiples, grid_step, min_singular_value, transform_point, CanvasTransform, ConvexPolygon, ForwardProjection,
+    WorldExtent,
+};
 use crate::project::{LayerAdjustment, RenderSettings};
 
 /// Canvas size cap for interactive previews (keeps re-rendering responsive).
@@ -23,6 +29,19 @@ const MIN_LAYER_SCALE: f64 = 0.001;
 
 const RGBA_CHANNELS: usize = 4;
 const TRANSPARENT: Rgba<u8> = Rgba([0, 0, 0, 0]);
+
+/// Global world metres over which a layer fades out towards the edge of the
+/// ground it covers, so where it ends on top of another layer there is no
+/// hard seam.
+const SEAM_FEATHER_M: f64 = 2.0;
+/// Smallest feather: keeps a pixel on the very edge of every layer covering
+/// it from going blank.
+const MIN_FEATHER: f64 = 1e-6;
+/// How decisively the finer of overlapping layers wins: a layer with `r`
+/// times the ground resolution of another gets `r^N` times its weight. At 16
+/// a 20 % finer layer contributes 95 %, so layers only mix where their
+/// resolutions are close, such as where two oblique photos hand over.
+const RESOLUTION_PREFERENCE: i32 = 16;
 
 /// Finest grid spacing baked into exports.
 const EXPORT_GRID_MIN_STEP_M: f64 = 1.0;
@@ -123,23 +142,84 @@ struct LayerSampler<'a> {
     src: &'a RgbaImage,
     /// Canvas pixel -> layer-local world metres (affine).
     canvas_to_local: Matrix3<f64>,
-    /// Layer-local ground this layer may paint: its range-limited extent.
+    /// Layer-local ground this layer may paint: the part of `visible_ground`
+    /// within this range-limited extent.
     local_extent: WorldExtent,
+    /// Outline of the ground the photo shows, in layer-local metres.
+    visible_ground: ConvexPolygon,
     local_to_img: ForwardProjection,
+    /// Global world metres per layer-local metre (the adjustment's scale).
+    local_to_global_scale: f64,
     opacity: f64,
 }
 
-impl LayerSampler<'_> {
-    /// The layer's colour at a canvas pixel, if the pixel shows ground this
+/// A canvas pixel that shows ground a layer covers.
+struct LayerHit {
+    color: Rgba<u8>,
+    /// The pixel's position in layer-local metres.
+    local: (f64, f64),
+}
+
+impl<'a> LayerSampler<'a> {
+    fn new(layer: &MapLayer<'a>, canvas_to_world: &Matrix3<f64>) -> Self {
+        let world_to_local =
+            layer.adjustment_matrix().try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
+        let calibration = layer.calibration;
+        Self {
+            src: layer.src,
+            canvas_to_local: world_to_local * canvas_to_world,
+            local_extent: calibration.image_extent,
+            visible_ground: ConvexPolygon::new(&visible_ground_outline(
+                layer.src.dimensions(),
+                &calibration.img_to_world,
+            )),
+            local_to_img: calibration.world_to_img,
+            local_to_global_scale: layer.adjustment.scale.max(MIN_LAYER_SCALE),
+            opacity: f64::from(layer.adjustment.opacity.clamp(0.0, 1.0)),
+        }
+    }
+
+    /// The layer's sample at a canvas pixel, if the pixel shows ground this
     /// layer covers (inside its range, in front of the camera, on the photo).
-    fn sample(&self, canvas_px: (f64, f64)) -> Option<Rgba<u8>> {
+    fn sample(&self, canvas_px: (f64, f64)) -> Option<LayerHit> {
         let local = transform_point(&self.canvas_to_local, canvas_px);
         if !self.local_extent.contains(local) {
             return None;
         }
         let (u, v) = self.local_to_img.apply(local)?;
-        bilinear_sample(self.src, u, v)
+        let color = bilinear_sample(self.src, u, v)?;
+        Some(LayerHit { color, local })
     }
+
+    /// This layer's claim to `hit` among overlapping layers, from its ground
+    /// resolution there (see [`RESOLUTION_PREFERENCE`]). Always positive.
+    fn resolution_weight(&self, hit: &LayerHit) -> f64 {
+        // Photo pixels per global metre in the direction the photo resolves
+        // worst. The hit passed `apply`, so the Jacobian exists.
+        let jacobian = self.local_to_img.jacobian(hit.local).unwrap_or_else(Matrix2::zeros);
+        let resolution = min_singular_value(&jacobian) / self.local_to_global_scale;
+        resolution.powi(RESOLUTION_PREFERENCE).max(f64::MIN_POSITIVE)
+    }
+
+    /// How fully the layer shows at `hit`: 1 inside, falling smoothly
+    /// towards [`MIN_FEATHER`] over the last [`SEAM_FEATHER_M`] before the
+    /// edge of the ground it paints.
+    fn feather(&self, hit: &LayerHit) -> f64 {
+        let edge_distance_m = self.edge_distance(hit.local) * self.local_to_global_scale;
+        smoothstep((edge_distance_m / SEAM_FEATHER_M).clamp(0.0, 1.0)).max(MIN_FEATHER)
+    }
+
+    /// Layer-local metres from `local` to the nearest edge of the ground
+    /// this layer paints.
+    fn edge_distance(&self, local: (f64, f64)) -> f64 {
+        self.visible_ground.distance_to_boundary(local).min(self.local_extent.distance_to_boundary(local))
+    }
+}
+
+/// Cubic ease from 0 to 1 on `[0, 1]` with zero slope at both ends, so the
+/// feather has no visible kink where it starts.
+fn smoothstep(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Renders all enabled layers onto one canvas covering their adjusted extents
@@ -167,40 +247,94 @@ pub fn render_on(canvas: &CanvasTransform, layers: &[MapLayer<'_>]) -> RgbaImage
     let samplers: Vec<LayerSampler> = layers
         .iter()
         .filter(|l| l.adjustment.enabled && l.adjustment.opacity > 0.0)
-        .map(|l| {
-            let world_to_local =
-                l.adjustment_matrix().try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
-            LayerSampler {
-                src: l.src,
-                canvas_to_local: world_to_local * canvas_to_world,
-                local_extent: l.calibration.image_extent,
-                local_to_img: l.calibration.world_to_img,
-                opacity: f64::from(l.adjustment.opacity.clamp(0.0, 1.0)),
-            }
-        })
+        .map(|l| LayerSampler::new(l, &canvas_to_world))
         .collect();
 
     let mut image = RgbaImage::new(canvas.width, canvas.height);
     let row_len = canvas.width as usize * RGBA_CHANNELS;
     image.par_chunks_mut(row_len).enumerate().for_each(|(cy, row)| {
         let (pixels, _) = row.as_chunks_mut::<RGBA_CHANNELS>();
+        let mut overlap = Vec::with_capacity(samplers.len());
         for (cx, pixel) in pixels.iter_mut().enumerate() {
             let canvas_px = (cx as f64 + 0.5, cy as f64 + 0.5);
-            *pixel = composite_pixel(&samplers, canvas_px).0;
+            *pixel = composite_pixel(&samplers, canvas_px, &mut overlap).0;
         }
     });
     image
 }
 
-/// Blends every layer's sample at one canvas pixel, back to front.
-fn composite_pixel(samplers: &[LayerSampler<'_>], canvas_px: (f64, f64)) -> Rgba<u8> {
-    let mut acc = Blend::TRANSPARENT;
-    for sampler in samplers {
-        if let Some(color) = sampler.sample(canvas_px) {
-            acc.over(color, sampler.opacity);
+/// One of several layers covering the pixel being composited.
+struct Covering<'s> {
+    sampler: &'s LayerSampler<'s>,
+    hit: LayerHit,
+    resolution_weight: f64,
+    feather: f64,
+}
+
+impl<'s> Covering<'s> {
+    fn new((sampler, hit): (&'s LayerSampler<'s>, LayerHit)) -> Self {
+        Self { resolution_weight: sampler.resolution_weight(&hit), feather: sampler.feather(&hit), sampler, hit }
+    }
+}
+
+/// Composites the layers covering one canvas pixel. Most pixels are covered
+/// by at most one layer (every single-photo preview, most of a merged map),
+/// which is painted directly; the blend weights are only computed where
+/// layers overlap. (A plain loop: chained iterators measured ~30 % slower.)
+///
+/// `overlap` is scratch space, reused across pixels to avoid allocating.
+fn composite_pixel<'s>(
+    samplers: &'s [LayerSampler<'s>],
+    canvas_px: (f64, f64),
+    overlap: &mut Vec<Covering<'s>>,
+) -> Rgba<u8> {
+    let mut alone = None;
+    for (index, sampler) in samplers.iter().enumerate() {
+        let Some(hit) = sampler.sample(canvas_px) else {
+            continue;
+        };
+        match alone.take() {
+            None => alone = Some((sampler, hit)),
+            Some(first) => {
+                let rest = samplers[index + 1..].iter().filter_map(|other| Some((other, other.sample(canvas_px)?)));
+                overlap.clear();
+                overlap.extend([first, (sampler, hit)].into_iter().chain(rest).map(Covering::new));
+                return blend_overlap(overlap);
+            }
         }
     }
-    acc.to_rgba()
+    alone.map_or(TRANSPARENT, |(sampler, hit)| {
+        let mut color = Blend::TRANSPARENT;
+        color.over(hit.color, sampler.opacity);
+        color.to_rgba()
+    })
+}
+
+/// Blends several layers covering the same pixel.
+///
+/// The layers are painted with "over" from the coarsest to the finest, each
+/// with its alpha scaled by its feather and by its share of the resolution
+/// weight painted so far. With opaque, unfeathered layers that is exactly
+/// the resolution-weighted average, so the finest layer dominates. Near its
+/// edge a layer fades out over whatever lies beneath, and a layer's opacity
+/// below 1 lets the layers beneath show through, as the opacity slider
+/// promises. The colour is then normalised by what was painted, so feathers
+/// never leave holes, and the alpha is the layers' combined coverage. The
+/// result does not depend on tab order, except between layers of exactly
+/// equal resolution.
+fn blend_overlap(overlap: &mut [Covering<'_>]) -> Rgba<u8> {
+    overlap.sort_by(|a, b| a.resolution_weight.total_cmp(&b.resolution_weight));
+    let mut color = Blend::TRANSPARENT;
+    let mut transparency = 1.0;
+    let mut weight_so_far = 0.0;
+    for layer in overlap.iter() {
+        weight_so_far += layer.resolution_weight;
+        let share = layer.resolution_weight / weight_so_far;
+        let opacity = layer.sampler.opacity;
+        color.over(layer.hit.color, opacity * layer.feather * share);
+        transparency *= 1.0 - opacity * f64::from(layer.hit.color.0[3]) / 255.0;
+    }
+    color.with_alpha(1.0 - transparency).to_rgba()
 }
 
 /// Straight (non-premultiplied) colour accumulated in f64 so that several
@@ -231,6 +365,14 @@ impl Blend {
             *dst = (s * src_a + *dst * self.alpha * (1.0 - src_a)) / out_a;
         }
         self.alpha = out_a;
+    }
+
+    /// The same colour with another alpha; transparent stays transparent.
+    fn with_alpha(self, alpha: f64) -> Self {
+        if self.alpha <= 0.0 {
+            return Self::TRANSPARENT;
+        }
+        Self { alpha, ..self }
     }
 
     fn to_rgba(self) -> Rgba<u8> {
@@ -490,5 +632,108 @@ mod tests {
         let layer = MapLayer { src: &src, calibration: &calibration, adjustment };
         let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };
         assert!(render_map(&[layer], &params).is_none());
+    }
+
+    const RED: Rgba<u8> = Rgba([255, 0, 0, 255]);
+    const BLUE: Rgba<u8> = Rgba([0, 0, 255, 255]);
+
+    /// A uniform top-down photo of a `size_m` square whose lower-left corner
+    /// is at `origin`, with `px_per_m` photo pixels per metre.
+    fn top_down_photo(color: Rgba<u8>, origin: (f64, f64), size_m: f64, px_per_m: f64) -> (RgbaImage, Calibration) {
+        let size_px = size_m * px_per_m;
+        let point = |u: f64, v: f64| PointRecord {
+            label: String::new(),
+            pixel_u: u,
+            pixel_v: v,
+            world_x: origin.0 + u / px_per_m,
+            world_y: origin.1 + size_m - v / px_per_m,
+        };
+        let points = [point(0.0, 0.0), point(size_px, 0.0), point(size_px, size_px), point(0.0, size_px)];
+        let src = RgbaImage::from_pixel(size_px as u32, size_px as u32, color);
+        let calibration = calibrate(&points, src.dimensions(), NO_RANGE_LIMIT).unwrap();
+        (src, calibration)
+    }
+
+    fn layer<'a>((src, calibration): &'a (RgbaImage, Calibration)) -> MapLayer<'a> {
+        MapLayer { src, calibration, adjustment: LayerAdjustment::default() }
+    }
+
+    fn pixel_at(map: &RenderedMap, world: (f64, f64)) -> Rgba<u8> {
+        let (cx, cy) = map.canvas.world_to_canvas(world);
+        *map.image.get_pixel(cx as u32, cy as u32)
+    }
+
+    /// The map's colours along the world row `y`, from `x_from` to `x_to`.
+    fn row_colors(map: &RenderedMap, y: f64, x_from: f64, x_to: f64) -> Vec<Rgba<u8>> {
+        let (c_from, row) = map.canvas.world_to_canvas((x_from, y));
+        let (c_to, _) = map.canvas.world_to_canvas((x_to, y));
+        (c_from as u32..c_to as u32).map(|col| *map.image.get_pixel(col, row as u32)).collect()
+    }
+
+    /// Largest change of the blue channel between neighbouring pixels.
+    fn largest_blue_step(colors: &[Rgba<u8>]) -> u8 {
+        colors.windows(2).map(|w| w[0].0[2].abs_diff(w[1].0[2])).max().unwrap()
+    }
+
+    /// A coarse photo (5 px/m) of 0..40 m and, inside it, a finer one
+    /// (10 px/m) of 10..30 m.
+    fn coarse_and_fine() -> [(RgbaImage, Calibration); 2] {
+        [top_down_photo(RED, (0.0, 0.0), 40.0, 5.0), top_down_photo(BLUE, (10.0, 10.0), 20.0, 10.0)]
+    }
+
+    #[test]
+    fn finer_layer_wins_where_layers_overlap_whatever_the_tab_order() {
+        let [coarse, fine] = coarse_and_fine();
+        let params = RenderParams { pixels_per_meter: 4.0, margin_m: 0.0, max_canvas_dim: 1000 };
+        let fine_last = render_map(&[layer(&coarse), layer(&fine)], &params).unwrap();
+        let fine_first = render_map(&[layer(&fine), layer(&coarse)], &params).unwrap();
+        assert_eq!(pixel_at(&fine_last, (20.0, 20.0)), BLUE);
+        assert_eq!(pixel_at(&fine_last, (5.0, 5.0)), RED, "only the coarse photo covers this");
+        assert!(fine_last.image == fine_first.image, "tab order must not matter");
+    }
+
+    #[test]
+    fn finer_layer_fades_in_at_its_edge_instead_of_cutting() {
+        let [coarse, fine] = coarse_and_fine();
+        let params = RenderParams { pixels_per_meter: 20.0, margin_m: 0.0, max_canvas_dim: 2000 };
+        let map = render_map(&[layer(&coarse), layer(&fine)], &params).unwrap();
+        // Across the fine photo's left edge at x = 10 m.
+        let across_edge = row_colors(&map, 20.0, 9.0, 10.0 + SEAM_FEATHER_M + 0.5);
+        assert_eq!(across_edge.first(), Some(&RED));
+        assert_eq!(across_edge.last(), Some(&BLUE));
+        assert!(across_edge.windows(2).all(|w| w[0].0[2] <= w[1].0[2]), "the fade must be monotonic");
+        assert!(largest_blue_step(&across_edge) < 64, "hard seam: {across_edge:?}");
+        // The fade spans the whole feather width: halfway through, half blue.
+        let halfway = pixel_at(&map, (10.0 + SEAM_FEATHER_M / 2.0, 20.0));
+        assert!(halfway.0[2].abs_diff(128) < 16, "{halfway:?}");
+    }
+
+    #[test]
+    fn equal_resolution_layers_cross_fade_across_their_overlap() {
+        let left = top_down_photo(RED, (0.0, 0.0), 20.0, 5.0);
+        let right = top_down_photo(BLUE, (15.0, 0.0), 20.0, 5.0);
+        let params = RenderParams { pixels_per_meter: 20.0, margin_m: 0.0, max_canvas_dim: 2000 };
+        let map = render_map(&[layer(&left), layer(&right)], &params).unwrap();
+        // The overlap is 15..20 m; its middle is far enough from both edges.
+        let middle = pixel_at(&map, (17.5, 10.0));
+        assert!(middle.0[0].abs_diff(middle.0[2]) <= 1, "{middle:?} should be an even mix");
+        let across_overlap = row_colors(&map, 10.0, 14.0, 21.0);
+        assert_eq!((across_overlap.first(), across_overlap.last()), (Some(&RED), Some(&BLUE)));
+        assert!(largest_blue_step(&across_overlap) < 64, "hard seam: {across_overlap:?}");
+        assert!(across_overlap.iter().all(|c| c.0[3] == 255), "feathering must not leave holes");
+    }
+
+    /// Lowering a layer's opacity shows what lies beneath it, even when it
+    /// is the preferred layer.
+    #[test]
+    fn opacity_lets_the_layers_beneath_show_through() {
+        let [coarse, fine] = coarse_and_fine();
+        let mut translucent = layer(&fine);
+        translucent.adjustment.opacity = 0.5;
+        let params = RenderParams { pixels_per_meter: 4.0, margin_m: 0.0, max_canvas_dim: 1000 };
+        let map = render_map(&[translucent, layer(&coarse)], &params).unwrap();
+        let [r, g, b, a] = pixel_at(&map, (20.0, 20.0)).0;
+        assert!(r.abs_diff(128) <= 1 && b.abs_diff(128) <= 1 && g == 0, "{:?}", [r, g, b]);
+        assert_eq!(a, 255);
     }
 }

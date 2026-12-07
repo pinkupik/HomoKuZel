@@ -2,7 +2,7 @@
 //! boxes, and the world (metres) <-> canvas (pixels) mapping used by every
 //! rendered map.
 
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::{Matrix2, Matrix3, Vector3};
 
 /// Points whose homogeneous depth is below this fraction of the reference
 /// depth are treated as on (or beyond) the horizon: ~1e6x farther away than
@@ -61,6 +61,21 @@ impl ForwardProjection {
         (p.z * self.sign >= self.min_depth).then(|| (p.x / p.z, p.y / p.z))
     }
 
+    /// The Jacobian of the mapping at `p` (how a small step in the source
+    /// space moves the result), or `None` where [`Self::apply`] is.
+    pub fn jacobian(&self, p: (f64, f64)) -> Option<Matrix2<f64>> {
+        let (u, v) = self.apply(p)?;
+        let m = &self.matrix;
+        let depth = Self::depth_of(m, p);
+        // Quotient rule on u = p.x / p.z and v = p.y / p.z.
+        #[rustfmt::skip]
+        let jacobian = Matrix2::new(
+            m[(0, 0)] - u * m[(2, 0)], m[(0, 1)] - u * m[(2, 1)],
+            m[(1, 0)] - v * m[(2, 0)], m[(1, 1)] - v * m[(2, 1)],
+        ) / depth;
+        Some(jacobian)
+    }
+
     /// Maps the visible part of a convex polygon: clips it to the in-front
     /// half-plane, then projects the remaining vertices.
     ///
@@ -89,6 +104,51 @@ impl ForwardProjection {
             }
         }
         clipped
+    }
+}
+
+/// Smallest singular value of a 2x2 matrix: the least it stretches any
+/// direction. Computed as `|det| / σ_max`, which avoids the cancellation of
+/// the direct formula when the matrix is nearly singular.
+pub fn min_singular_value(m: &Matrix2<f64>) -> f64 {
+    let squared_sum = m.norm_squared();
+    let det = m.determinant();
+    let max_squared = 0.5 * (squared_sum + (squared_sum * squared_sum - 4.0 * det * det).max(0.0).sqrt());
+    if max_squared <= 0.0 {
+        return 0.0;
+    }
+    det.abs() / max_squared.sqrt()
+}
+
+/// A convex polygon, prepared for distance queries from points inside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConvexPolygon {
+    /// Per edge with non-zero length: a point on it and its unit normal.
+    edges: Vec<((f64, f64), (f64, f64))>,
+}
+
+impl ConvexPolygon {
+    /// `vertices` in order (either orientation). Repeated vertices are allowed.
+    pub fn new(vertices: &[(f64, f64)]) -> Self {
+        let edges = vertices
+            .iter()
+            .zip(vertices.iter().cycle().skip(1))
+            .filter_map(|(&a, &b)| {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let len = dx.hypot(dy);
+                (len > 0.0 && len.is_finite()).then(|| (a, (-dy / len, dx / len)))
+            })
+            .collect();
+        Self { edges }
+    }
+
+    /// Distance from a point inside the polygon to its boundary. Inside a
+    /// convex polygon that is the distance to the nearest edge's line.
+    pub fn distance_to_boundary(&self, (x, y): (f64, f64)) -> f64 {
+        self.edges
+            .iter()
+            .map(|&((ax, ay), (nx, ny))| ((x - ax) * nx + (y - ay) * ny).abs())
+            .fold(f64::INFINITY, f64::min)
     }
 }
 
@@ -171,6 +231,11 @@ impl WorldExtent {
             y_min: self.y_min.min(other.y_min),
             y_max: self.y_max.max(other.y_max),
         }
+    }
+
+    /// Distance from a point inside the extent to its nearest side.
+    pub fn distance_to_boundary(&self, (x, y): (f64, f64)) -> f64 {
+        (x - self.x_min).min(self.x_max - x).min(y - self.y_min).min(self.y_max - y)
     }
 
     /// Overlap of two extents, or `None` if they are disjoint.
@@ -369,5 +434,53 @@ mod tests {
         assert!(WorldExtent::from_points([]).is_none());
         let u = e.union(&WorldExtent { x_min: 0.0, x_max: 9.0, y_min: 0.0, y_max: 1.0 });
         assert_eq!(u, WorldExtent { x_min: -3.0, x_max: 9.0, y_min: -1.0, y_max: 5.0 });
+    }
+
+    #[test]
+    fn jacobian_matches_finite_differences() {
+        let proj = horizon_projection();
+        let p = (250.0, 420.0);
+        let jacobian = proj.jacobian(p).unwrap();
+        let step = 1e-4;
+        for (col, (dx, dy)) in [(step, 0.0), (0.0, step)].into_iter().enumerate() {
+            let ahead = proj.apply((p.0 + dx, p.1 + dy)).unwrap();
+            let behind = proj.apply((p.0 - dx, p.1 - dy)).unwrap();
+            let numeric = [(ahead.0 - behind.0) / (2.0 * step), (ahead.1 - behind.1) / (2.0 * step)];
+            for (row, expected) in numeric.into_iter().enumerate() {
+                assert!((jacobian[(row, col)] - expected).abs() < 1e-6, "J[{row},{col}]");
+            }
+        }
+        assert!(proj.jacobian((320.0, 100.0)).is_none(), "beyond the horizon");
+    }
+
+    #[test]
+    fn min_singular_value_is_the_weakest_stretch() {
+        assert!((min_singular_value(&Matrix2::new(2.0, 0.0, 0.0, 3.0)) - 2.0).abs() < EPS);
+        let (sin, cos) = 0.7f64.sin_cos();
+        let rotated = Matrix2::new(cos, -sin, sin, cos) * Matrix2::new(4.0, 0.0, 0.0, 0.5);
+        assert!((min_singular_value(&rotated) - 0.5).abs() < EPS);
+        assert_eq!(min_singular_value(&Matrix2::new(1.0, 2.0, 2.0, 4.0)), 0.0);
+        assert_eq!(min_singular_value(&Matrix2::zeros()), 0.0);
+    }
+
+    #[test]
+    fn distance_to_boundary_of_a_convex_polygon() {
+        // A 10 x 4 rectangle with a repeated vertex, in both orientations.
+        let outline = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.0), (10.0, 4.0), (0.0, 4.0)];
+        let reversed: Vec<_> = outline.iter().rev().copied().collect();
+        for polygon in [ConvexPolygon::new(&outline), ConvexPolygon::new(&reversed)] {
+            assert!((polygon.distance_to_boundary((1.0, 2.0)) - 1.0).abs() < EPS);
+            assert!((polygon.distance_to_boundary((5.0, 3.5)) - 0.5).abs() < EPS);
+        }
+        let triangle = ConvexPolygon::new(&[(0.0, 0.0), (4.0, 0.0), (0.0, 4.0)]);
+        // Nearest to the hypotenuse x + y = 4.
+        assert!((triangle.distance_to_boundary((1.5, 1.5)) - 0.5_f64.hypot(0.5)).abs() < EPS);
+    }
+
+    #[test]
+    fn distance_to_boundary_of_an_extent() {
+        let e = WorldExtent { x_min: 0.0, x_max: 10.0, y_min: -2.0, y_max: 2.0 };
+        assert!((e.distance_to_boundary((9.0, 0.0)) - 1.0).abs() < EPS);
+        assert!((e.distance_to_boundary((5.0, -1.5)) - 0.5).abs() < EPS);
     }
 }

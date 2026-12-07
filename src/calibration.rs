@@ -93,11 +93,18 @@ pub fn calibrate(
 }
 
 /// World bounding box of the part of the image that shows ground in front of
-/// the camera: the image rectangle clipped at the horizon, then projected.
-pub fn visible_ground_extent((width, height): (u32, u32), img_to_world: &ForwardProjection) -> Option<WorldExtent> {
+/// the camera.
+pub fn visible_ground_extent(image_size: (u32, u32), img_to_world: &ForwardProjection) -> Option<WorldExtent> {
+    WorldExtent::from_points(visible_ground_outline(image_size, img_to_world))
+}
+
+/// World outline of the ground the image shows in front of the camera: the
+/// image rectangle clipped at the horizon, then projected. A convex polygon,
+/// because the clipped rectangle lies on one side of the vanishing line.
+pub fn visible_ground_outline((width, height): (u32, u32), img_to_world: &ForwardProjection) -> Vec<(f64, f64)> {
     let (w, h) = (f64::from(width), f64::from(height));
     let image_outline = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
-    WorldExtent::from_points(img_to_world.project_visible(&image_outline))
+    img_to_world.project_visible(&image_outline)
 }
 
 #[cfg(test)]
