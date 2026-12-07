@@ -325,11 +325,14 @@ impl HomoKuzelApp {
         let quality = PreviewQuality::for_current_input(ctx);
         match self.active {
             ActiveTab::Image(i) => self.tabs[i].refresh_preview(ctx, &self.settings, quality),
-            ActiveTab::Merge if self.merged.needs_refresh(quality) => {
-                let track_bounds = self.track.layout().bounds();
-                status = Some(self.merged.recompute(ctx, &self.tabs, &self.settings, quality, track_bounds));
+            ActiveTab::Merge => {
+                if self.merged.needs_refresh(quality) {
+                    let track_bounds = self.track.layout().bounds();
+                    let rendered = self.merged.refresh(ctx, &self.tabs, &self.settings, quality, track_bounds);
+                    status = rendered.or(status);
+                }
+                status = self.merged.poll(ctx, &self.tabs).or(status);
             }
-            ActiveTab::Merge => {}
         }
         status
     }

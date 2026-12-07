@@ -33,8 +33,8 @@ pub fn upload(ctx: &egui::Context, name: impl Into<String>, image: ColorImage) -
 }
 
 /// Replaces a texture's contents (any size) without allocating a new texture.
-pub fn replace_rgba(texture: &mut TextureHandle, image: &RgbaImage) {
-    texture.set(color_image(image), TextureOptions::LINEAR);
+pub fn replace(texture: &mut TextureHandle, image: ColorImage) {
+    texture.set(image, TextureOptions::LINEAR);
 }
 
 /// An RGBA image in the form textures are made from.

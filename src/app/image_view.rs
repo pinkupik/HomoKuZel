@@ -286,15 +286,16 @@ fn error_cell(ui: &mut egui::Ui, error_m: Option<f64>) {
 pub fn preview_panel(ui: &mut egui::Ui, tab: &mut ImageTab, show_grid: bool) {
     ui.horizontal(|ui| {
         ui.label("Live birdseye preview (scroll to zoom, drag to pan)");
-        if let Some(preview) = &tab.preview {
+        if let Some(preview) = tab.preview.shown() {
             ui.weak(preview.describe());
         }
         if ui.button("Fit").clicked() {
             tab.preview_view.reset();
         }
+        tab.preview.rendering_indicator(ui);
     });
 
-    let Some(preview) = &tab.preview else {
+    let Some(preview) = tab.preview.shown() else {
         let status = tab.status();
         ui.centered_and_justified(|ui| ui.label(RichText::new(&status.text).color(status.color())));
         return;

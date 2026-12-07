@@ -96,7 +96,10 @@ impl HomoKuzelApp {
         match confirm::show(ctx, confirmation) {
             Some(Choice::Confirmed) => {
                 let action = self.confirmation.take().expect("checked above").action;
-                self.perform(ctx, action);
+                // A task may have started while the dialog was open.
+                if self.may_start(&action) {
+                    self.perform(ctx, action);
+                }
             }
             Some(Choice::Cancelled) => self.confirmation = None,
             None => {}

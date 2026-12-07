@@ -4,7 +4,7 @@
 use egui::{DragValue, RichText, Slider};
 
 use super::image_tab::ImageTab;
-use super::map_preview::{MapPreview, PanWith, PreviewQuality};
+use super::map_preview::{LivePreview, MapPreview, PanWith, PreviewQuality};
 use super::status::Status;
 use super::theme;
 use super::viewport::ImageViewport;
@@ -13,9 +13,8 @@ use super::Action;
 use super::RenderSettings;
 use crate::calibration::MIN_POINTS;
 use crate::geometry::WorldExtent;
-use crate::progress::Progress;
 use crate::project::LayerAdjustment;
-use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
+use crate::warp::{self, MapLayer, RenderParams};
 
 const MERGED_TEXTURE_NAME: &str = "merged_map";
 /// World area shown when there is neither a calibrated photo nor a track.
@@ -42,44 +41,92 @@ pub enum MergeMode {
     Track,
 }
 
-#[derive(Default)]
 pub struct MergedMap {
     pub mode: MergeMode,
-    pub preview: Option<MapPreview>,
+    pub preview: LivePreview,
     pub viewport: ImageViewport,
     /// A layer or setting changed; recomposite next time the tab is shown.
     pub dirty: bool,
     pub selected_layer: usize,
+    /// The next render's summary must not replace the status, which holds
+    /// a result the user should read (e.g. what auto-align did).
+    keep_status: bool,
+    /// Whether the render in progress reports its summary in the status.
+    announce: bool,
+}
+
+impl Default for MergedMap {
+    fn default() -> Self {
+        Self {
+            mode: MergeMode::default(),
+            preview: LivePreview::new(MERGED_TEXTURE_NAME),
+            viewport: ImageViewport::default(),
+            dirty: false,
+            selected_layer: 0,
+            keep_status: false,
+            announce: true,
+        }
+    }
 }
 
 impl MergedMap {
-    /// Whether the composite must be re-rendered to show `quality`.
-    pub fn needs_refresh(&self, quality: PreviewQuality) -> bool {
-        self.dirty || self.preview.as_ref().is_some_and(|p| p.needs_upgrade(quality))
+    /// Marks the composite for re-rendering without that render's summary
+    /// replacing the current status.
+    pub fn invalidate_keeping_status(&mut self) {
+        self.dirty = true;
+        self.keep_status = true;
     }
 
-    /// Re-renders the composite. Without any calibrated layer an empty
-    /// world around `track_bounds` is shown, so a track can still be edited.
-    pub fn recompute(
+    /// Whether the composite must be re-rendered to show `quality`.
+    pub fn needs_refresh(&self, quality: PreviewQuality) -> bool {
+        self.dirty || self.preview.needs_upgrade(quality)
+    }
+
+    /// Re-renders the composite: a draft right away, full quality in the
+    /// background (see [`LivePreview`]). Without any calibrated layer an
+    /// empty world around `track_bounds` is shown, so a track can still be
+    /// edited. Returns the summary if the map shown changed already.
+    pub fn refresh(
         &mut self,
         ctx: &egui::Context,
         tabs: &[ImageTab],
         settings: &RenderSettings,
         quality: PreviewQuality,
         track_bounds: Option<WorldExtent>,
-    ) -> Status {
+    ) -> Option<Status> {
         self.dirty = false;
-        let max_dim = quality.max_canvas_dim();
-        let map = render_layers(tabs, settings, max_dim).unwrap_or_else(|| {
-            let extent = track_bounds.unwrap_or(EMPTY_WORLD_EXTENT);
-            warp::empty_map(extent, &RenderParams::new(settings, max_dim))
-        });
-        MapPreview::store(&mut self.preview, ctx, MERGED_TEXTURE_NAME, &map, quality);
-        self.summary(tabs)
+        self.announce = !std::mem::take(&mut self.keep_status);
+        let layers = layers(tabs);
+        let params = RenderParams::new(settings, quality.max_canvas_dim());
+        let render = move |progress: &_| {
+            let map = warp::render_map(&layers, &params, progress)?
+                .unwrap_or_else(|| warp::empty_map(track_bounds.unwrap_or(EMPTY_WORLD_EXTENT), &params));
+            Ok(Some(map))
+        };
+        let shown = self.preview.render(ctx, quality, render);
+        self.announced_summary(shown, tabs)
+    }
+
+    /// Shows a finished background render; call once per frame while the
+    /// merged map is visible. Returns the summary if the map shown changed.
+    pub fn poll(&mut self, ctx: &egui::Context, tabs: &[ImageTab]) -> Option<Status> {
+        let shown = self.preview.poll(ctx);
+        self.announced_summary(shown, tabs)
+    }
+
+    /// [`Self::poll`], blocking until the running render is done.
+    #[cfg(test)]
+    pub fn wait(&mut self, ctx: &egui::Context, tabs: &[ImageTab]) -> Option<Status> {
+        let shown = self.preview.wait(ctx);
+        self.announced_summary(shown, tabs)
+    }
+
+    fn announced_summary(&self, shown: bool, tabs: &[ImageTab]) -> Option<Status> {
+        (shown && self.announce).then(|| self.summary(tabs))
     }
 
     pub fn summary(&self, tabs: &[ImageTab]) -> Status {
-        match (&self.preview, enabled_calibrated_count(tabs)) {
+        match (self.preview.shown(), enabled_calibrated_count(tabs)) {
             (_, 0) => Status::info(
                 "No enabled, calibrated photos yet: showing an empty world (the track can still be edited).",
             ),
@@ -93,11 +140,6 @@ impl MergedMap {
 /// renderer skips them).
 pub fn layers(tabs: &[ImageTab]) -> Vec<MapLayer> {
     tabs.iter().filter_map(ImageTab::map_layer).collect()
-}
-
-/// Composites every enabled, calibrated tab.
-pub fn render_layers(tabs: &[ImageTab], settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
-    warp::render_map(&layers(tabs), &RenderParams::new(settings, max_canvas_dim), &Progress::new()).ok()?
 }
 
 pub fn enabled_calibrated_count(tabs: &[ImageTab]) -> usize {
@@ -117,7 +159,7 @@ pub fn map_view<'a>(
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new("Merged Map").strong());
-        if let Some(preview) = &merged.preview {
+        if let Some(preview) = merged.preview.shown() {
             let extent = preview.canvas.extent;
             ui.label(format!(
                 "Dimensions: {:.1}m x {:.1}m @ {:.1} px/m",
@@ -133,9 +175,10 @@ pub fn map_view<'a>(
             PanWith::AnyButton => "(scroll to zoom, drag to pan)",
             PanWith::MiddleButton => "(scroll to zoom, middle drag to pan)",
         });
+        merged.preview.rendering_indicator(ui);
     });
 
-    let Some(preview) = &merged.preview else {
+    let Some(preview) = merged.preview.shown() else {
         ui.centered_and_justified(|ui| {
             ui.label(format!("Rendering… (photos need at least {MIN_POINTS} reference points to appear here)."));
         });

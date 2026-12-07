@@ -73,16 +73,13 @@ impl HomoKuzelApp {
         self.status = Status::info(format!("Auto-aligning… (\"{fixed}\" stays fixed)"));
     }
 
-    fn finish_auto_align(&mut self, ctx: &egui::Context, layers: Vec<LayerSnapshot>, report: Option<AlignReport>) {
+    fn finish_auto_align(&mut self, _ctx: &egui::Context, layers: Vec<LayerSnapshot>, report: Option<AlignReport>) {
         let Some(report) = report else {
             // Only without enabled layers, which were filtered for above.
             self.status = Status::warning("Auto-align found no enabled layers to compare.");
             return;
         };
-        let summary = self.apply_alignment(&layers, &report);
-        // Re-render now, so the merged map's own summary doesn't replace this one.
-        self.recompute_dirty(ctx);
-        self.status = summary;
+        self.status = self.apply_alignment(&layers, &report);
     }
 
     /// Current tab index of every snapshotted layer, or `None` if any of
@@ -114,7 +111,8 @@ impl HomoKuzelApp {
                 tab.adjustment = corrected;
             }
         }
-        self.merged.dirty = true;
+        // The merged map's own summary must not replace the alignment report.
+        self.merged.invalidate_keeping_status();
         let name = |k: usize| self.tabs[tab_indices[k]].name.as_str();
         alignment_summary(report, &moves, name)
     }
@@ -277,6 +275,10 @@ mod tests {
         assert!(!app.is_busy());
         // Uniform grey photos have nothing to match on.
         assert!(app.status.text.starts_with("Auto-align moved nothing"), "{}", app.status.text);
+
+        assert!(app.recompute_dirty(&ctx).is_none(), "the merged map re-renders in the background");
+        assert!(app.merged.wait(&ctx, &app.tabs).is_none(), "its summary would hide the report");
+        assert!(app.merged.preview.shown().is_some());
     }
 
     #[test]

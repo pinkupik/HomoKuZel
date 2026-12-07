@@ -282,7 +282,8 @@ impl HomoKuzelApp {
         self.track.set_layout(imported.layout);
         self.project_path = Some(path.to_path_buf());
         self.prefs.remember_file(path);
-        self.merged = MergedMap { dirty: true, ..MergedMap::default() };
+        self.merged = MergedMap::default();
+        self.merged.dirty = true;
         self.active = ActiveTab::Image(0);
         // Recalibrate now so the load summary isn't replaced by a per-tab
         // status; that also pins alignment pivots, which belong to the baseline.

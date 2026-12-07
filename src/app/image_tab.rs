@@ -10,16 +10,15 @@ use image::RgbaImage;
 
 use super::assets;
 use super::history::History;
-use super::map_preview::{MapPreview, PreviewQuality};
+use super::map_preview::{LivePreview, PreviewQuality};
 use super::status::Status;
 use super::units::format_cm;
 use super::viewport::ImageViewport;
 use super::RenderSettings;
 use crate::calibration::{self, Calibration, CalibrationError};
 use crate::photo;
-use crate::progress::Progress;
 use crate::project::{self, ImageTabRecord, LayerAdjustment, PixelFrame, PointRecord};
-use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
+use crate::warp::{self, MapLayer, RenderParams};
 
 const POINT_LABEL_PREFIX: &str = "P";
 const TITLE_MAX_CHARS: usize = 18;
@@ -112,7 +111,7 @@ pub struct ImageTab {
     pub photo_view: ImageViewport,
     pub preview_view: ImageViewport,
     pub calibration: Option<Calibration>,
-    pub preview: Option<MapPreview>,
+    pub preview: LivePreview,
     /// The preview no longer matches the calibration or render settings.
     preview_stale: bool,
     pub adjustment: LayerAdjustment,
@@ -137,7 +136,7 @@ impl ImageTab {
             photo_view: ImageViewport::default(),
             preview_view: ImageViewport::default(),
             calibration: None,
-            preview: None,
+            preview: LivePreview::new(format!("birdseye_{id}")),
             preview_stale: false,
             adjustment: LayerAdjustment::default(),
             dirty: false,
@@ -201,7 +200,7 @@ impl ImageTab {
         self.pending = None;
         self.dragging = None;
         self.calibration = None;
-        self.preview = None;
+        self.preview.clear();
         // The alignment (and its pivot) belonged to the previous photo.
         self.adjustment = LayerAdjustment { enabled: self.adjustment.enabled, ..LayerAdjustment::default() };
         self.photo_view.reset();
@@ -337,13 +336,6 @@ impl ImageTab {
         })
     }
 
-    /// Renders this tab alone, ignoring its merge adjustment.
-    pub fn render(&self, settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
-        let layer = self.birdseye_layer()?;
-        let progress = Progress::new();
-        warp::render_map(&[layer], &RenderParams::new(settings, max_canvas_dim), &progress).ok()?
-    }
-
     /// This tab alone, as its birdseye view shows it: without its merge
     /// adjustment. `None` unless calibrated.
     pub fn birdseye_layer(&self) -> Option<MapLayer> {
@@ -378,17 +370,20 @@ impl ImageTab {
     }
 
     /// Re-renders the birdseye preview if it is stale or a draft that should
-    /// now be full quality. Only worth calling for the visible tab.
+    /// now be full quality, and shows a finished background render. Only
+    /// worth calling for the visible tab.
     pub fn refresh_preview(&mut self, ctx: &egui::Context, settings: &RenderSettings, quality: PreviewQuality) {
-        let needs_upgrade = self.preview.as_ref().is_some_and(|p| p.needs_upgrade(quality));
-        if !self.preview_stale && !needs_upgrade {
+        self.preview.poll(ctx);
+        if !self.preview_stale && !self.preview.needs_upgrade(quality) {
             return;
         }
         self.preview_stale = false;
-        match self.render(settings, quality.max_canvas_dim()) {
-            Some(map) => MapPreview::store(&mut self.preview, ctx, format!("birdseye_{}", self.id), &map, quality),
-            None => self.preview = None,
-        }
+        let Some(layer) = self.birdseye_layer() else {
+            self.preview.clear();
+            return;
+        };
+        let params = RenderParams::new(settings, quality.max_canvas_dim());
+        self.preview.render(ctx, quality, move |progress| warp::render_map(&[layer], &params, progress));
     }
 
     fn recalibrate(&mut self, settings: &RenderSettings) -> Status {

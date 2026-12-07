@@ -43,8 +43,9 @@ Pure logic (no egui; unit-tested):
 | `geometry.rs` | `transform_point`, `ForwardProjection` (a homography restricted to in front of the camera; horizon clipping), `WorldExtent`, `CanvasTransform` (world ↔ canvas pixels) |
 | `homography.rs` | `solve_homography` (normalized DLT, smallest eigenvector of AᵀA). It rejects non-finite input, a non-unique null space (duplicates) and a near-singular normalized H (collinear layouts). Also `rms_without_each` (outlier hint) |
 | `calibration.rs` | `calibrate(points, image_size, max_range_m) -> Calibration`: fit, forward/backward projections, visible-ground extent, outlier hint. **Single entry point** for both GUI and CLI |
-| `warp.rs` | `render_map(&[MapLayer], &RenderParams)`: one renderer for single-tab previews, the merged map and exports. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
-| `georef.rs` | Georeference sidecars for exported PNGs (`.pgw` world file + `.georef.json`), `save_georeferenced_png` (used by GUI and CLI), `resolution_note` (warns when the size cap lowered px/m) |
+| `warp.rs` | `render_map(&[MapLayer], &RenderParams, &Progress)`: one renderer for single-tab previews, the merged map and exports. `MapLayer` owns an `Arc` of its photo and a clone of its calibration, so it can go to a worker thread. Also `layer_adjustment_matrix`, `draw_grid_overlay` and the canvas size caps |
+| `progress.rs` | `Progress`: shared stage label, done/total counts and a cancel flag, and `Cancelled`. Long computations (`render_on`, `align::prepare`/`align`, photo decoding) advance it and return `Err(Cancelled)` once it is cancelled. Callers begin the stage, so several renders can form one |
+| `georef.rs` | Georeference sidecars for exported PNGs (`.pgw` world file + `.georef.json`), `export_map` (render at export resolution, optional grid, PNG and sidecars; the one export of GUI and CLI), `resolution_note` (warns when the size cap lowered px/m) |
 | `photo.rs` | `photo::load` (decode + apply EXIF orientation; GUI and CLI) and `upright_points` (converts `PixelFrame::Stored` points of old projects) |
 | `updater.rs` | Self-update (Linux, Windows, macOS arm64) from the rolling `continuous` GitHub release: `Updater::check` (manifest commit ≠ `HOMOKUZEL_COMMIT`) and `install` (sha256, test-run, rename; Windows moves the running exe aside first and `remove_retired` deletes it at the next start; macOS re-signs the `.app`). `for_this_build` is `None` unless CI set the commit, so dev builds never replace themselves |
 | `window_backend.rs` | Linux: prefer X11/XWayland when `DISPLAY` is set, because winit 0.30's Wayland backend has no file drop and no window icon |
@@ -58,7 +59,9 @@ GUI (`src/app/`):
 | File | Role |
 |---|---|
 | `mod.rs` | `HomoKuzelApp`, `ActiveTab`, `Action`. Tab management, `perform`, undo dispatch, `recompute_dirty`, the frame layout, `App::save` |
-| `auto_align.rs` | Runs `align::align` on a worker thread (input prepared on the UI thread), polls the result, applies it as one undoable step; results are discarded if alignments changed meanwhile |
+| `job.rs` | `Job<T>`: work on a new thread with its own `Progress`; `poll` once per frame (repaints every 100 ms while running). **Dropping a job cancels it**, so replacing one never applies a stale result |
+| `task.rs` | `Task`: the one user-started background operation (load project, open photos, export, auto-align). `Task::spawn(ctx, name, context, work, finish)` runs `work` as a `Job`, then `finish(app, ctx, context, result)` on the UI thread. Toolbar progress bar + Cancel (`Action::CancelTask`). While one runs, actions with `Action::starts_task` are refused in `request` (and their buttons disabled) |
+| `auto_align.rs` | Runs `align::prepare` + `align::align` as a task, applies the result as one undoable step; results are discarded if alignments changed meanwhile |
 | `auto_update.rs` | Runs `updater` on a worker thread at startup (preference `auto_update`), polls the result |
 | `session.rs` | Protecting work: `project_snapshot`, `is_modified`, `confirmation_for`, `request`, close interception, window title |
 | `confirm.rs` | The "discard work?" modal |
@@ -69,11 +72,11 @@ GUI (`src/app/`):
 | `overlay.rs` | `WorldView` (screen ↔ world metres), adaptive grid, axes, cursor coordinate readout |
 | `image_tab.rs` | `ImageTab` state: image, points, calibration, preview. `from_record` / `to_record`, `open_image` vs `attach_image`, `recompute` |
 | `image_view.rs` | Photo panel (markers, drag/click handling), point-entry `Modal`, points table, preview panel |
-| `merge_view.rs` | `MergedMap` state (incl. `MergeMode::{Align, Track}`), `render_layers`, map view (returns the `ViewFrame`), layer list and adjustment editor |
+| `merge_view.rs` | `MergedMap` state (incl. `MergeMode::{Align, Track}`), `layers`, `refresh`/`poll` of its `LivePreview`, map view (returns the `ViewFrame`), layer list and adjustment editor |
 | `track_editor.rs` | `TrackEditor`: tools (cone kinds, car, start/finish line), gestures on the map via `WorldView`, drawing, side panel, track undo |
 | `toolbar.rs` | Top panel: buttons, px/m and margin, tab bar, status line. Returns `Action`s |
 | `viewport.rs` | `ImageViewport` (zoom about cursor, pan) and `ViewFrame` (screen ↔ texture mapping). Used by every image view |
-| `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform` and `PreviewQuality`. `store()` reuses the texture; `show()` = view + pan + optional overlay |
+| `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform` and `PreviewQuality`; `show()` = view + pan + optional overlay. `LivePreview`: renders drafts inline and full quality as a `Job`, keeps the previous map on screen meanwhile, reuses the texture |
 | `units.rs` | Display formatting of lengths (`format_cm`) |
 | `dialogs.rs` | rfd dialogs, `IMAGE_EXTENSIONS` (must match the `image` crate features in Cargo.toml), default file names |
 | `status.rs`, `theme.rs`, `assets.rs` | Typed status messages, colours and error thresholds, embedded logo and texture upload |
@@ -100,7 +103,8 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 - **Unsaved changes** are derived: `is_modified()` compares `project_snapshot()` with `saved_project`, the baseline taken on save, load and startup. Never add a manual "modified" flag, and don't cache `is_modified`: one in-memory snapshot per frame is cheap (no I/O), and a cache would need the same invalidation a flag does. The window title shows `*`, and closing the window with unsaved changes is intercepted (`CancelClose`, then a confirmable `Action::Quit`).
 - **Undo** uses `history::History<T>`, which stores snapshots. `observe(current, editing)` runs once per frame and records a step when a gesture ends (no pointer button held, no text field focused). Every edit is therefore covered without per-site bookkeeping. Point edits have per-tab history; Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y yield to a focused text field.
 - **Dirty flags**: an edit sets `tab.dirty` or `merged.dirty`. At the end of the frame, `recompute_dirty` recalibrates every dirty tab (cheap; the merge needs it) but **renders only what is visible**: the active tab's preview (`refresh_preview`, lazily, via `preview_stale`) or the merged map. Exports render separately.
-- **Preview quality**: while any pointer button is down, previews render at `PreviewQuality::Draft` (1024 px cap), then re-render at full quality on release (`needs_upgrade`). `MapPreview::store` reuses the GPU texture (`TextureHandle::set`) instead of allocating one per frame.
+- **Preview quality**: while any pointer button is down, previews render at `PreviewQuality::Draft` (1024 px cap) right away on the UI thread, then re-render at full quality on release (`needs_upgrade`) **in the background** (`LivePreview`); a new render cancels the running one. The texture image is converted on the worker and the GPU texture is reused (`TextureHandle::set`). The merged map's summary goes to the status when its render lands, unless `invalidate_keeping_status` (auto-align) asked to keep the status.
+- **Background work**: nothing slow runs on the UI thread. Project loading and opening photos decode in parallel (`LoadedProject::read`, `PhotoLoad`, which also prepares the texture image); the session changes only in the task's `finish`. Opening into a tab remembers its id, not its index.
 - `open_image` (the user picks a new photo: points and views are reset) is deliberately separate from `attach_image` (pixels only, used when restoring a project). Don't merge them.
 - `NativeOptions.persistence_path` is keyed by `APP_TITLE`, not `APP_ID`, so preferences saved before the app id existed survive. `APP_ID` must match `StartupWMClass` in `packaging/linux/homokuzel.desktop`.
 - Tabs are addressed by index, so `close_tab` fixes up `active` and `selected_layer`. `ImageTab.id` exists only to keep texture names unique.
@@ -148,7 +152,7 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 - Per pair, only pyramid levels where the overlap has `MIN_LEVEL_OVERLAP_PX` are used. The sampling stride comes from the overlap size, and only reference pixels the warp maps into the moving layer's valid bounds are visited (`LevelPair::sampling_region`), so cost scales with the overlap, not the layers. Refinement is Levenberg–Marquardt: a step is kept only if the correlation rises.
 - `solve_consistent` drops the pair disagreeing most with the global solution while it exceeds `MAX_CONSTRAINT_RESIDUAL_PX`. Within a single loop the misfit is shared, so only a lower-correlated (or multiply-looped) false match can be singled out.
 - Every pair overlapping in at least `MIN_OVERLAP_PX` ends with a `PairOutcome` (used, too little texture, implausible, weak, inconsistent); smaller overlaps are not reported. The status names the anchor, each moved layer's shift/rotation/scale, every unused pair with its reason, and layers left unconnected to the anchor.
-- A running alignment snapshots each layer (tab id, homography, extent, adjustment, pivot) and finds tabs by id when the result arrives; any change discards it. Loading a project cancels it.
+- A running alignment snapshots each layer (tab id, homography, extent, adjustment, pivot) and finds tabs by id when the result arrives; any change discards it. It runs as a task, so it can be cancelled, and nothing else that starts a task can run meanwhile.
 - `warp::map_canvas` / `render_on` render single layers onto a shared canvas; `render_map` is built from them.
 - Tests: synthetic registration with rotation/scale/relighting, exact global solve, and an end-to-end case (photo misplaced by 1.2 m / 1.5° comes back within 5 cm / 0.1°).
 
