@@ -2,16 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
-use image::RgbaImage;
-
 use crate::calibration::{self, Calibration};
 use crate::georef;
+use crate::mipmap::MipPyramid;
 use crate::photo;
 use crate::project::{self, ImageTabRecord, Project};
 use crate::track::{self, ConeKind, TrackLayout};
 use crate::updater::Updater;
 use crate::warp::{self, MapLayer, RenderParams};
+use anyhow::Context;
 
 const EXPORT_COMMAND: &str = "export";
 const EXPORT_TRACK_COMMAND: &str = "export-track";
@@ -137,7 +136,7 @@ pub fn run_update() -> anyhow::Result<()> {
 /// A tab whose image loaded and whose points produced a valid homography.
 struct CalibratedTab<'a> {
     record: &'a ImageTabRecord,
-    image: RgbaImage,
+    image: MipPyramid,
     calibration: Calibration,
 }
 
@@ -198,7 +197,7 @@ fn calibrate_tab<'a>(
     let upright = photo::upright_points(&record.points, record.pixel_frame, orientation, image.dimensions());
     let points = upright.as_deref().unwrap_or(&record.points);
     let calibration = calibration::calibrate(points, image.dimensions(), max_range_m)?;
-    Ok(CalibratedTab { record, image, calibration })
+    Ok(CalibratedTab { record, image: MipPyramid::new(image), calibration })
 }
 
 #[cfg(test)]

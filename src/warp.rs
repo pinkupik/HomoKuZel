@@ -1,16 +1,19 @@
 //! Renders calibrated images onto a metric top-down canvas.
 //!
 //! Every output pixel is inverse-mapped (canvas -> global world -> layer-local
-//! world -> source image) and bilinearly sampled; layers are blended with the
+//! world -> source image) and sampled from the photo's mip pyramid at the
+//! pixel's local scale (bilinear when magnifying, trilinear when shrinking, so
+//! fine texture doesn't alias); layers are blended with the
 //! "over" operator in tab order. Rendering is parallelised over rows with rayon
 //! so the live preview keeps up while points are being dragged.
 
 use image::{Rgba, RgbaImage};
-use nalgebra::Matrix3;
+use nalgebra::{Matrix2, Matrix3};
 use rayon::prelude::*;
 
 use crate::calibration::Calibration;
 use crate::geometry::{grid_multiples, grid_step, transform_point, CanvasTransform, ForwardProjection, WorldExtent};
+use crate::mipmap::{self, MipPyramid};
 use crate::project::{LayerAdjustment, RenderSettings};
 
 /// Canvas size cap for interactive previews (keeps re-rendering responsive).
@@ -47,7 +50,7 @@ impl RenderParams {
 
 /// One calibrated image placed on the shared world canvas.
 pub struct MapLayer<'a> {
-    pub src: &'a RgbaImage,
+    pub src: &'a MipPyramid,
     pub calibration: &'a Calibration,
     pub adjustment: LayerAdjustment,
 }
@@ -120,9 +123,11 @@ pub fn corrected_adjustment(
 
 /// Precomputed per-layer sampling state for the render loop.
 struct LayerSampler<'a> {
-    src: &'a RgbaImage,
+    src: &'a MipPyramid,
     /// Canvas pixel -> layer-local world metres (affine).
     canvas_to_local: Matrix3<f64>,
+    /// Linear part of `canvas_to_local`: metres per canvas pixel step.
+    canvas_to_local_linear: Matrix2<f64>,
     /// Layer-local ground this layer may paint: its range-limited extent.
     local_extent: WorldExtent,
     local_to_img: ForwardProjection,
@@ -137,8 +142,9 @@ impl LayerSampler<'_> {
         if !self.local_extent.contains(local) {
             return None;
         }
-        let (u, v) = self.local_to_img.apply(local)?;
-        bilinear_sample(self.src, u, v)
+        let (img, local_to_img_jacobian) = self.local_to_img.apply_with_jacobian(local)?;
+        let footprint = mipmap::footprint(&(local_to_img_jacobian * self.canvas_to_local_linear));
+        self.src.sample(img, footprint)
     }
 }
 
@@ -170,9 +176,11 @@ pub fn render_on(canvas: &CanvasTransform, layers: &[MapLayer<'_>]) -> RgbaImage
         .map(|l| {
             let world_to_local =
                 l.adjustment_matrix().try_inverse().expect("a similarity with scale >= MIN_LAYER_SCALE is invertible");
+            let canvas_to_local = world_to_local * canvas_to_world;
             LayerSampler {
                 src: l.src,
-                canvas_to_local: world_to_local * canvas_to_world,
+                canvas_to_local,
+                canvas_to_local_linear: canvas_to_local.fixed_view::<2, 2>(0, 0).into_owned(),
                 local_extent: l.calibration.image_extent,
                 local_to_img: l.calibration.world_to_img,
                 opacity: f64::from(l.adjustment.opacity.clamp(0.0, 1.0)),
@@ -241,39 +249,6 @@ impl Blend {
         let [r, g, b] = self.rgb.map(to_u8);
         Rgba([r, g, b, to_u8(self.alpha * 255.0)])
     }
-}
-
-/// Bilinear sample at continuous image coordinates `(u, v)`, or `None`
-/// outside the image.
-///
-/// Uses the same convention as clicked points and image extents: pixel `k`
-/// covers `[k, k+1)` with its centre at `k + 0.5`. Within half a pixel of the
-/// border the nearest edge pixels are used, so the whole image is rendered.
-#[inline]
-fn bilinear_sample(src: &RgbaImage, u: f64, v: f64) -> Option<Rgba<u8>> {
-    let (w, h) = src.dimensions();
-    if !(0.0..f64::from(w)).contains(&u) || !(0.0..f64::from(h)).contains(&v) {
-        return None;
-    }
-    // Shift to pixel-centre coordinates, where integer values hit centres.
-    let x = (u - 0.5).clamp(0.0, f64::from(w - 1));
-    let y = (v - 0.5).clamp(0.0, f64::from(h - 1));
-    let (x0, y0) = (x.floor() as u32, y.floor() as u32);
-    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let (fx, fy) = (x - f64::from(x0), y - f64::from(y0));
-
-    let p00 = src.get_pixel(x0, y0).0;
-    let p10 = src.get_pixel(x1, y0).0;
-    let p01 = src.get_pixel(x0, y1).0;
-    let p11 = src.get_pixel(x1, y1).0;
-
-    let mut out = [0u8; RGBA_CHANNELS];
-    for c in 0..RGBA_CHANNELS {
-        let top = f64::from(p00[c]) * (1.0 - fx) + f64::from(p10[c]) * fx;
-        let bot = f64::from(p01[c]) * (1.0 - fx) + f64::from(p11[c]) * fx;
-        out[c] = (top * (1.0 - fy) + bot * fy).round() as u8;
-    }
-    Some(Rgba(out))
 }
 
 /// Bakes a metric grid and an origin cross into an exported canvas. Lines are
@@ -404,7 +379,8 @@ mod tests {
     /// rendered pixel back onto the matching source pixel.
     #[test]
     fn render_map_reproduces_an_orthographic_image() {
-        let src = RgbaImage::from_fn(20, 10, |x, y| Rgba([(x * 10) as u8, (y * 20) as u8, 7, 255]));
+        let photo = RgbaImage::from_fn(20, 10, |x, y| Rgba([(x * 10) as u8, (y * 20) as u8, 7, 255]));
+        let src = MipPyramid::new(photo.clone());
         let point =
             |u: f64, v: f64| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: -v };
         let points = [point(0.0, 0.0), point(19.0, 0.0), point(19.0, 9.0), point(0.0, 9.0)];
@@ -416,9 +392,43 @@ mod tests {
         assert_eq!((map.canvas.width, map.canvas.height), (20, 10));
         // Pixel centres map onto pixel centres, so samples are exact copies,
         // including the last row and column.
-        assert_eq!(map.image.get_pixel(5, 5).0, src.get_pixel(5, 5).0);
-        assert_eq!(map.image.get_pixel(19, 9).0, src.get_pixel(19, 9).0);
-        assert_eq!(map.image.get_pixel(0, 0).0, src.get_pixel(0, 0).0);
+        assert_eq!(map.image.get_pixel(5, 5).0, photo.get_pixel(5, 5).0);
+        assert_eq!(map.image.get_pixel(19, 9).0, photo.get_pixel(19, 9).0);
+        assert_eq!(map.image.get_pixel(0, 0).0, photo.get_pixel(0, 0).0);
+    }
+
+    /// Shrinking a photo of 1 px black/white checks (4 photo pixels per
+    /// canvas pixel) gives their mean everywhere. Point sampling would give
+    /// black or white depending on sub-pixel position: shimmer.
+    #[test]
+    fn shrunk_render_filters_fine_detail() {
+        const PHOTO_PX_PER_M: f64 = 4.0;
+        let photo = RgbaImage::from_fn(64, 64, |x, y| {
+            let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+            Rgba([v, v, v, 255])
+        });
+        let point = |u: f64, v: f64| PointRecord {
+            label: String::new(),
+            pixel_u: u,
+            pixel_v: v,
+            world_x: u / PHOTO_PX_PER_M,
+            world_y: -v / PHOTO_PX_PER_M,
+        };
+        let points = [point(0.0, 0.0), point(64.0, 0.0), point(64.0, 64.0), point(0.0, 64.0)];
+        let calibration = calibrate(&points, photo.dimensions(), NO_RANGE_LIMIT).unwrap();
+        let src = MipPyramid::new(photo);
+        // A slight rotation: canvas pixels fall at arbitrary sub-pixel positions.
+        let adjustment = LayerAdjustment { rotation_deg: 7.0, ..LayerAdjustment::default() };
+        let layer = MapLayer { src: &src, calibration: &calibration, adjustment };
+        let params = RenderParams { pixels_per_meter: 1.0, margin_m: 0.0, max_canvas_dim: 100 };
+
+        let map = render_map(&[layer], &params).unwrap();
+        let (w, h) = map.image.dimensions();
+        let interior = (w / 4..3 * w / 4).flat_map(|x| (h / 4..3 * h / 4).map(move |y| (x, y)));
+        for (x, y) in interior {
+            let [r, g, b, a] = map.image.get_pixel(x, y).0;
+            assert!(a == 255 && r == g && g == b && (126..=129).contains(&r), "({x},{y}): {r}");
+        }
     }
 
     #[test]
@@ -460,7 +470,7 @@ mod tests {
                 PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: x, world_y: y }
             })
             .collect();
-        let src = RgbaImage::from_pixel(640, 480, Rgba([200, 100, 50, 255]));
+        let src = MipPyramid::new(RgbaImage::from_pixel(640, 480, Rgba([200, 100, 50, 255])));
         let range = 2.0;
         let calibration = calibrate(&points, src.dimensions(), range).unwrap();
         let layer = MapLayer { src: &src, calibration: &calibration, adjustment: LayerAdjustment::default() };
@@ -480,7 +490,7 @@ mod tests {
 
     #[test]
     fn render_map_skips_disabled_layers() {
-        let src = RgbaImage::new(4, 4);
+        let src = MipPyramid::new(RgbaImage::new(4, 4));
         let points: Vec<_> = [(0.0, 0.0), (3.0, 0.0), (3.0, 3.0), (0.0, 3.0)]
             .iter()
             .map(|&(u, v)| PointRecord { label: String::new(), pixel_u: u, pixel_v: v, world_x: u, world_y: v })

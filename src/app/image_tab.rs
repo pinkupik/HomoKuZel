@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use egui::TextureHandle;
 use image::metadata::Orientation;
-use image::RgbaImage;
 
 use super::assets;
 use super::history::History;
@@ -15,6 +14,7 @@ use super::units::format_cm;
 use super::viewport::ImageViewport;
 use super::RenderSettings;
 use crate::calibration::{self, Calibration, CalibrationError};
+use crate::mipmap::MipPyramid;
 use crate::photo;
 use crate::project::{self, ImageTabRecord, LayerAdjustment, PixelFrame, PointRecord};
 use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
@@ -25,7 +25,8 @@ const TITLE_ELLIPSIS: &str = "…";
 const NO_IMAGE_HINT: &str = "Load an image to begin.";
 
 pub struct LoadedImage {
-    pub pixels: RgbaImage,
+    /// The upright photo at every mip level; the base level is what is shown.
+    pub pixels: MipPyramid,
     pub texture: TextureHandle,
 }
 
@@ -177,7 +178,7 @@ impl ImageTab {
     fn attach_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<Orientation> {
         let photo::Photo { pixels, orientation } = photo::load(path)?;
         let texture = assets::upload_rgba(ctx, format!("src_image_{}", self.id), &pixels);
-        self.image = Some(LoadedImage { pixels, texture });
+        self.image = Some(LoadedImage { pixels: MipPyramid::new(pixels), texture });
         self.image_path = Some(path.to_path_buf());
         Ok(orientation)
     }
@@ -397,6 +398,7 @@ fn file_name_or(path: &Path, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::RgbaImage;
 
     fn point(label: &str) -> PointRecord {
         PointRecord { label: label.into(), pixel_u: 0.0, pixel_v: 0.0, world_x: 0.0, world_y: 0.0 }

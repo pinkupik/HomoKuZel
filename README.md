@@ -113,7 +113,7 @@ Projects are saved as JSON containing every image tab (image path, point coordin
 | `geometry.rs` | Point transforms, world extents, world ↔ canvas mapping |
 | `homography.rs` | Normalized DLT solver (eigendecomposition of AᵀA) |
 | `calibration.rs` | Reference points → homography + ground extent (shared by GUI and CLI) |
-| `warp.rs` | Inverse-mapped bilinear rendering and layer compositing, parallelized with rayon |
+| `warp.rs` | Inverse-mapped rendering (mipmapped, trilinear when shrinking) and layer compositing, parallelized with rayon |
 | `project.rs` | JSON project save/load (serde) |
 | `app/` | GUI (eframe/egui): tabs, views, toolbar, dialogs |
 

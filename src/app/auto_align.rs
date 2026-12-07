@@ -248,6 +248,7 @@ mod tests {
     use crate::app::preferences::Preferences;
     use crate::app::status::StatusKind;
     use crate::app::{assets, ActiveTab};
+    use crate::mipmap::MipPyramid;
     use image::{Rgba, RgbaImage};
 
     const IMAGE_SIZE: u32 = 64;
@@ -263,7 +264,7 @@ mod tests {
         let pixels = RgbaImage::from_pixel(IMAGE_SIZE, IMAGE_SIZE, Rgba([128, 128, 128, 255]));
         for tab in &mut app.tabs {
             let texture = assets::upload_rgba(&ctx, format!("test_{}", tab.id), &pixels);
-            tab.image = Some(LoadedImage { pixels: pixels.clone(), texture });
+            tab.image = Some(LoadedImage { pixels: MipPyramid::new(pixels.clone()), texture });
             let size = f64::from(IMAGE_SIZE);
             for (u, v) in [(0.0, 0.0), (size, 0.0), (size, size), (0.0, size)] {
                 tab.add_point((u, v), (u / 100.0, -v / 100.0));

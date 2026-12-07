@@ -2,7 +2,7 @@
 //! boxes, and the world (metres) <-> canvas (pixels) mapping used by every
 //! rendered map.
 
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::{Matrix2, Matrix3, Vector3};
 
 /// Points whose homogeneous depth is below this fraction of the reference
 /// depth are treated as on (or beyond) the horizon: ~1e6x farther away than
@@ -56,9 +56,31 @@ impl ForwardProjection {
     }
 
     /// Maps `p`, or `None` if it lies behind the camera / beyond the horizon.
-    pub fn apply(&self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
-        let p = self.matrix * Vector3::new(x, y, 1.0);
-        (p.z * self.sign >= self.min_depth).then(|| (p.x / p.z, p.y / p.z))
+    pub fn apply(&self, p: (f64, f64)) -> Option<(f64, f64)> {
+        self.homogeneous_in_front(p).map(|q| (q.x / q.z, q.y / q.z))
+    }
+
+    /// Like [`Self::apply`], plus the Jacobian of the mapping at `p`: how far
+    /// the image of `p` moves per unit step along each source axis
+    /// (columns = d/dx, d/dy). It tells a sampler how large a source
+    /// neighbourhood one destination pixel covers.
+    pub fn apply_with_jacobian(&self, p: (f64, f64)) -> Option<((f64, f64), Matrix2<f64>)> {
+        let q = self.homogeneous_in_front(p)?;
+        let (u, v) = (q.x / q.z, q.y / q.z);
+        let m = &self.matrix;
+        // Quotient rule on u = (m0·p) / (m2·p), and likewise for v.
+        #[rustfmt::skip]
+        let jacobian = Matrix2::new(
+            m[(0, 0)] - u * m[(2, 0)], m[(0, 1)] - u * m[(2, 1)],
+            m[(1, 0)] - v * m[(2, 0)], m[(1, 1)] - v * m[(2, 1)],
+        ) / q.z;
+        Some(((u, v), jacobian))
+    }
+
+    /// `matrix · (x, y, 1)`, if that point lies in front of the camera.
+    fn homogeneous_in_front(&self, (x, y): (f64, f64)) -> Option<Vector3<f64>> {
+        let q = self.matrix * Vector3::new(x, y, 1.0);
+        (q.z * self.sign >= self.min_depth).then_some(q)
     }
 
     /// Maps the visible part of a convex polygon: clips it to the in-front
@@ -258,6 +280,31 @@ mod tests {
 
     fn extent() -> WorldExtent {
         WorldExtent { x_min: -10.0, x_max: 30.0, y_min: -5.0, y_max: 15.0 }
+    }
+
+    /// The analytic Jacobian matches central finite differences of `apply`.
+    #[test]
+    fn forward_projection_jacobian_matches_finite_differences() {
+        #[rustfmt::skip]
+        let h = Matrix3::new(
+            0.02, 0.003, -6.4,
+            -0.001, 0.01, -4.0,
+            0.0002, -0.01, 3.0,
+        );
+        let projection = ForwardProjection::new(h, (320.0, 400.0));
+        let p = (250.0, 380.0);
+        let (mapped, jacobian) = projection.apply_with_jacobian(p).unwrap();
+        assert_eq!(Some(mapped), projection.apply(p));
+
+        let step = 1e-4;
+        let derivative = |dx: f64, dy: f64| {
+            let (a, b) =
+                (projection.apply((p.0 + dx, p.1 + dy)).unwrap(), projection.apply((p.0 - dx, p.1 - dy)).unwrap());
+            ((a.0 - b.0) / (2.0 * step), (a.1 - b.1) / (2.0 * step))
+        };
+        let (d_dx, d_dy) = (derivative(step, 0.0), derivative(0.0, step));
+        let numeric = Matrix2::new(d_dx.0, d_dy.0, d_dx.1, d_dy.1);
+        assert!((jacobian - numeric).norm() < 1e-7 * jacobian.norm(), "{jacobian} vs {numeric}");
     }
 
     #[test]

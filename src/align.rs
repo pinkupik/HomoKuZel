@@ -879,6 +879,7 @@ fn mark_inconsistent(pairs: &mut [PairReport], dropped: &[PairConstraint]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mipmap::MipPyramid;
 
     const SIZE: usize = 400;
 
@@ -975,7 +976,8 @@ mod tests {
             let t = texture(u, v) as u8;
             Rgba([t, t.wrapping_mul(3), 255 - t, 255])
         };
-        let photo = |u0: u32| RgbaImage::from_fn(350, 300, |u, v| ortho(f64::from(u + u0), f64::from(v)));
+        let photo =
+            |u0: u32| MipPyramid::new(RgbaImage::from_fn(350, 300, |u, v| ortho(f64::from(u + u0), f64::from(v))));
         let points_for = |u0: f64| -> Vec<PointRecord> {
             [(10.0, 10.0), (340.0, 10.0), (340.0, 290.0), (10.0, 290.0)]
                 .iter()
