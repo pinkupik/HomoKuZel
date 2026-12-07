@@ -1,11 +1,10 @@
 //! A rendered map uploaded to the GPU, together with the canvas transform
 //! that relates its pixels to world metres.
 
-use egui::TextureHandle;
-
+use super::assets::DisplayTexture;
 use super::overlay::{self, WorldView};
+use super::theme;
 use super::viewport::{ImageViewport, ViewFrame};
-use super::{assets, theme};
 use crate::geometry::CanvasTransform;
 use crate::warp::{self, RenderedMap};
 
@@ -49,7 +48,7 @@ impl PreviewQuality {
 }
 
 pub struct MapPreview {
-    pub texture: TextureHandle,
+    pub texture: DisplayTexture,
     pub canvas: CanvasTransform,
     pub quality: PreviewQuality,
 }
@@ -66,12 +65,12 @@ impl MapPreview {
     ) {
         match slot {
             Some(preview) => {
-                assets::replace_rgba(&mut preview.texture, &map.image);
+                preview.texture.replace(ctx, &map.image);
                 preview.canvas = map.canvas;
                 preview.quality = quality;
             }
             None => {
-                let texture = assets::upload_rgba(ctx, texture_name, &map.image);
+                let texture = DisplayTexture::upload(ctx, texture_name, &map.image);
                 *slot = Some(Self { texture, canvas: map.canvas, quality });
             }
         }

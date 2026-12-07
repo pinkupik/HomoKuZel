@@ -3,11 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::TextureHandle;
 use image::metadata::Orientation;
 use image::RgbaImage;
 
-use super::assets;
+use super::assets::DisplayTexture;
 use super::history::History;
 use super::map_preview::{MapPreview, PreviewQuality};
 use super::status::Status;
@@ -25,8 +24,23 @@ const TITLE_ELLIPSIS: &str = "…";
 const NO_IMAGE_HINT: &str = "Load an image to begin.";
 
 pub struct LoadedImage {
+    /// Full resolution: points, calibration and rendering use these.
     pub pixels: RgbaImage,
-    pub texture: TextureHandle,
+    texture_name: String,
+    /// Uploaded when the photo is first shown, so the upload sees the GPU's
+    /// real texture size limit (it isn't known before the first frame).
+    texture: Option<DisplayTexture>,
+}
+
+impl LoadedImage {
+    pub fn new(pixels: RgbaImage, texture_name: String) -> Self {
+        Self { pixels, texture_name, texture: None }
+    }
+
+    /// The photo for display, which may be downscaled to fit the GPU.
+    pub fn texture(&mut self, ctx: &egui::Context) -> &DisplayTexture {
+        self.texture.get_or_insert_with(|| DisplayTexture::upload(ctx, self.texture_name.as_str(), &self.pixels))
+    }
 }
 
 /// A marker being dragged. The offset between the marker and the pointer at
@@ -111,12 +125,7 @@ impl ImageTab {
     /// Restores a saved tab. The image failing to load is not fatal: the tab
     /// keeps its points so the user can see what was lost, and the error is
     /// returned for reporting.
-    pub fn from_record(
-        ctx: &egui::Context,
-        id: usize,
-        record: ImageTabRecord,
-        project_file: &Path,
-    ) -> (Self, Option<anyhow::Error>) {
+    pub fn from_record(id: usize, record: ImageTabRecord, project_file: &Path) -> (Self, Option<anyhow::Error>) {
         let mut tab = Self::new(id);
         if !record.name.is_empty() {
             tab.name = record.name;
@@ -129,7 +138,7 @@ impl ImageTab {
         let load_error = record.image_path.and_then(|stored| {
             let path = project::resolve_image_path(project_file, &stored);
             tab.image_path = Some(path.clone());
-            match tab.attach_image(ctx, &path) {
+            match tab.attach_image(&path) {
                 Ok(orientation) => {
                     tab.bring_points_upright(orientation);
                     None
@@ -153,8 +162,8 @@ impl ImageTab {
 
     /// Puts a new photo in this tab. Reference points belong to the previous
     /// photo's pixels, so they, the derived calibration and the views are reset.
-    pub fn open_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<()> {
-        self.attach_image(ctx, path)?;
+    pub fn open_image(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.attach_image(path)?;
         self.name = file_name_or(path, &self.name);
         self.points.clear();
         self.pixel_frame = PixelFrame::Upright;
@@ -171,13 +180,12 @@ impl ImageTab {
         Ok(())
     }
 
-    /// Loads pixels (upright) and texture only; leaves points and settings
+    /// Loads pixels (upright) only; leaves points and settings
     /// untouched and returns the EXIF orientation that was applied.
     /// On failure the tab keeps whatever image (and path) it had.
-    fn attach_image(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<Orientation> {
+    fn attach_image(&mut self, path: &Path) -> anyhow::Result<Orientation> {
         let photo::Photo { pixels, orientation } = photo::load(path)?;
-        let texture = assets::upload_rgba(ctx, format!("src_image_{}", self.id), &pixels);
-        self.image = Some(LoadedImage { pixels, texture });
+        self.image = Some(LoadedImage::new(pixels, format!("src_image_{}", self.id)));
         self.image_path = Some(path.to_path_buf());
         Ok(orientation)
     }
@@ -429,7 +437,6 @@ mod tests {
 
     #[test]
     fn restoring_a_tab_keeps_its_points_even_if_the_image_is_missing() {
-        let ctx = egui::Context::default();
         let record = ImageTabRecord {
             name: "a.jpg".into(),
             image_path: Some(PathBuf::from("does/not/exist.jpg")),
@@ -437,7 +444,7 @@ mod tests {
             adjustment: LayerAdjustment::default(),
             pixel_frame: PixelFrame::Stored,
         };
-        let (tab, error) = ImageTab::from_record(&ctx, 1, record, Path::new("project.json"));
+        let (tab, error) = ImageTab::from_record(1, record, Path::new("project.json"));
         assert!(error.is_some());
         assert_eq!(tab.points.len(), 2);
 
@@ -467,9 +474,8 @@ mod tests {
             adjustment: LayerAdjustment { rotation_deg: 5.0, ..LayerAdjustment::default() },
             pixel_frame: PixelFrame::Stored,
         };
-        let ctx = egui::Context::default();
         let settings = RenderSettings { max_range_m: 2.0, ..RenderSettings::default() };
-        let (mut tab, _) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        let (mut tab, _) = ImageTab::from_record(1, record, &dir.join("project.json"));
         tab.recompute(&settings);
         let pinned = tab.adjustment.pivot.expect("pivot pinned on first calibration");
 
@@ -513,8 +519,7 @@ mod tests {
             adjustment: LayerAdjustment::default(),
             pixel_frame: PixelFrame::Stored,
         };
-        let ctx = egui::Context::default();
-        let (mut tab, _) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        let (mut tab, _) = ImageTab::from_record(1, record, &dir.join("project.json"));
         tab.recompute(&RenderSettings::default());
         assert!(tab.is_calibrated());
         assert_eq!(tab.adjustment.pivot, None);
@@ -523,7 +528,7 @@ mod tests {
         tab.pin_pivot_if_aligned();
         assert!(tab.adjustment.pivot.is_some(), "aligning pins it");
 
-        tab.open_image(&ctx, &dir.join("photo.png")).unwrap();
+        tab.open_image(&dir.join("photo.png")).unwrap();
         assert_eq!(tab.adjustment, LayerAdjustment::default(), "a new photo starts unaligned");
         std::fs::remove_dir_all(dir).ok();
     }
@@ -542,8 +547,7 @@ mod tests {
             adjustment: LayerAdjustment::default(),
             pixel_frame: PixelFrame::Stored,
         };
-        let ctx = egui::Context::default();
-        let (mut tab, error) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        let (mut tab, error) = ImageTab::from_record(1, record, &dir.join("project.json"));
         assert!(error.is_none(), "{error:?}");
         assert_eq!((tab.points[0].pixel_u, tab.points[0].pixel_v), (7.0, 2.0));
         assert_eq!(tab.to_record(&dir.join("project.json")).pixel_frame, PixelFrame::Upright);
@@ -558,7 +562,6 @@ mod tests {
         let image_path = dir.join("photo.png");
         RgbaImage::new(8, 8).save(&image_path).unwrap();
 
-        let ctx = egui::Context::default();
         let record = ImageTabRecord {
             name: "photo.png".into(),
             image_path: Some(PathBuf::from("photo.png")),
@@ -566,7 +569,7 @@ mod tests {
             adjustment: LayerAdjustment::default(),
             pixel_frame: PixelFrame::Stored,
         };
-        let (tab, error) = ImageTab::from_record(&ctx, 1, record, &dir.join("project.json"));
+        let (tab, error) = ImageTab::from_record(1, record, &dir.join("project.json"));
         assert!(error.is_none(), "{error:?}");
         assert!(tab.has_image());
         assert_eq!(tab.points.len(), 3);

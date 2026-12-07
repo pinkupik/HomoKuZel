@@ -72,11 +72,12 @@ GUI (`src/app/`):
 | `merge_view.rs` | `MergedMap` state (incl. `MergeMode::{Align, Track}`), `render_layers`, map view (returns the `ViewFrame`), layer list and adjustment editor |
 | `track_editor.rs` | `TrackEditor`: tools (cone kinds, car, start/finish line), gestures on the map via `WorldView`, drawing, side panel, track undo |
 | `toolbar.rs` | Top panel: buttons, px/m and margin, tab bar, status line. Returns `Action`s |
-| `viewport.rs` | `ImageViewport` (zoom about cursor, pan) and `ViewFrame` (screen ↔ texture mapping). Used by every image view |
-| `map_preview.rs` | `MapPreview`: an uploaded texture plus its `CanvasTransform` and `PreviewQuality`. `store()` reuses the texture; `show()` = view + pan + optional overlay |
+| `viewport.rs` | `ImageViewport` (zoom about cursor, pan) and `ViewFrame` (screen ↔ image-pixel mapping, in the shown image's own pixels whatever its texture's resolution). Used by every image view |
+| `map_preview.rs` | `MapPreview`: a `DisplayTexture` plus its `CanvasTransform` and `PreviewQuality`. `store()` reuses the texture; `show()` = view + pan + optional overlay |
 | `units.rs` | Display formatting of lengths (`format_cm`) |
 | `dialogs.rs` | rfd dialogs, `IMAGE_EXTENSIONS` (must match the `image` crate features in Cargo.toml), default file names |
-| `status.rs`, `theme.rs`, `assets.rs` | Typed status messages, colours and error thresholds, embedded logo and texture upload |
+| `status.rs`, `theme.rs` | Typed status messages, colours and error thresholds |
+| `assets.rs` | Embedded logo/icon and `DisplayTexture`, the only way images reach the GPU: anything larger than the GPU's `max_texture_side` is uploaded downscaled, while `image_size()` keeps the original size |
 
 ## Coordinate systems (read this before touching any geometry)
 
@@ -101,6 +102,7 @@ Per canvas pixel and layer, the renderer (`LayerSampler::sample`) maps canvas �
 - **Undo** uses `history::History<T>`, which stores snapshots. `observe(current, editing)` runs once per frame and records a step when a gesture ends (no pointer button held, no text field focused). Every edit is therefore covered without per-site bookkeeping. Point edits have per-tab history; Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y yield to a focused text field.
 - **Dirty flags**: an edit sets `tab.dirty` or `merged.dirty`. At the end of the frame, `recompute_dirty` recalibrates every dirty tab (cheap; the merge needs it) but **renders only what is visible**: the active tab's preview (`refresh_preview`, lazily, via `preview_stale`) or the merged map. Exports render separately.
 - **Preview quality**: while any pointer button is down, previews render at `PreviewQuality::Draft` (1024 px cap), then re-render at full quality on release (`needs_upgrade`). `MapPreview::store` reuses the GPU texture (`TextureHandle::set`) instead of allocating one per frame.
+- **GPU textures** go through `assets::DisplayTexture`. egui_glow panics on a texture side above the GPU limit, so oversized images are shown downscaled; views lay out and map in the original image's pixels, and picking, calibration and rendering always use the full-resolution `LoadedImage.pixels`. A photo's texture is uploaded lazily on first display (`LoadedImage::texture`), because the real limit is only known once frames run (during app creation egui still reports its 2048 default).
 - `open_image` (the user picks a new photo: points and views are reset) is deliberately separate from `attach_image` (pixels only, used when restoring a project). Don't merge them.
 - `NativeOptions.persistence_path` is keyed by `APP_TITLE`, not `APP_ID`, so preferences saved before the app id existed survive. `APP_ID` must match `StartupWMClass` in `packaging/linux/homokuzel.desktop`.
 - Tabs are addressed by index, so `close_tab` fixes up `active` and `selected_layer`. `ImageTab.id` exists only to keep texture names unique.

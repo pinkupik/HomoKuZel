@@ -32,11 +32,11 @@ pub struct WorldView<'a> {
 
 impl WorldView<'_> {
     pub fn world_to_screen(&self, world: (f64, f64)) -> Pos2 {
-        self.frame.texture_to_screen(self.canvas.world_to_canvas(world))
+        self.frame.image_to_screen(self.canvas.world_to_canvas(world))
     }
 
     pub fn screen_to_world(&self, pos: Pos2) -> (f64, f64) {
-        self.canvas.canvas_to_world(self.frame.screen_to_texture(pos))
+        self.canvas.canvas_to_world(self.frame.screen_to_image(pos))
     }
 
     /// Screen points per world metre.

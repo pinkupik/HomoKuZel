@@ -1,18 +1,20 @@
-//! A zoomable, pannable view of one texture, plus the screen <-> texture
+//! A zoomable, pannable view of one image, plus the screen <-> image pixel
 //! coordinate mapping for whatever is drawn on top of it.
 
-use egui::{Color32, Pos2, Rect, Response, Sense, TextureHandle, Vec2};
+use egui::{Color32, Pos2, Rect, Response, Sense, Vec2};
+
+use super::assets::DisplayTexture;
 
 const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 40.0;
 /// Zoom factor per scrolled point: `zoom *= exp(scroll * SENSITIVITY)`.
 const SCROLL_ZOOM_SENSITIVITY: f32 = 0.0015;
-/// Never magnify past this when fitting a small texture to the view.
+/// Never magnify past this when fitting a small image to the view.
 const MAX_FIT_SCALE: f32 = 2.0;
 const FULL_UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
 /// Persistent zoom/pan state. `zoom == 1` means "fit to view"; `pan` is the
-/// offset of the texture centre from the view centre, in screen points.
+/// offset of the image centre from the view centre, in screen points.
 #[derive(Debug, Clone, Copy)]
 pub struct ImageViewport {
     zoom: f32,
@@ -25,23 +27,24 @@ impl Default for ImageViewport {
     }
 }
 
-/// Where the texture landed on screen this frame.
+/// Where the image landed on screen this frame. Coordinates are in the shown
+/// image's own pixels (photo or canvas), whatever resolution its texture has.
 pub struct ViewFrame {
     pub response: Response,
     /// The whole view area.
     pub rect: Rect,
-    /// Screen rectangle occupied by the texture.
+    /// Screen rectangle occupied by the image.
     pub image_rect: Rect,
-    /// Screen points per texture pixel.
+    /// Screen points per image pixel.
     pub scale: f32,
 }
 
 impl ViewFrame {
-    pub fn texture_to_screen(&self, (u, v): (f64, f64)) -> Pos2 {
+    pub fn image_to_screen(&self, (u, v): (f64, f64)) -> Pos2 {
         self.image_rect.min + Vec2::new(u as f32, v as f32) * self.scale
     }
 
-    pub fn screen_to_texture(&self, pos: Pos2) -> (f64, f64) {
+    pub fn screen_to_image(&self, pos: Pos2) -> (f64, f64) {
         let local = (pos - self.image_rect.min) / self.scale;
         (f64::from(local.x), f64::from(local.y))
     }
@@ -57,13 +60,13 @@ impl ImageViewport {
     }
 
     /// Allocates all available space, applies scroll/pinch zoom around the
-    /// pointer, and paints `background` plus the texture. Panning is left to
+    /// pointer, and paints `background` plus the image. Panning is left to
     /// the caller (via [`Self::pan_by`]) because some views use drags for
     /// other things, such as moving markers.
-    pub fn show(&mut self, ui: &mut egui::Ui, texture: &TextureHandle, background: Color32) -> ViewFrame {
+    pub fn show(&mut self, ui: &mut egui::Ui, texture: &DisplayTexture, background: Color32) -> ViewFrame {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let texture_size = texture.size_vec2();
-        let fit_scale = (rect.width() / texture_size.x).min(rect.height() / texture_size.y).min(MAX_FIT_SCALE);
+        let image_size = texture.image_size();
+        let fit_scale = (rect.width() / image_size.x).min(rect.height() / image_size.y).min(MAX_FIT_SCALE);
 
         if let Some(pointer) = response.hover_pos() {
             let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta().y * SCROLL_ZOOM_SENSITIVITY).exp());
@@ -71,7 +74,7 @@ impl ImageViewport {
         }
 
         let scale = fit_scale * self.zoom;
-        let image_rect = Rect::from_center_size(rect.center() + self.pan, texture_size * scale);
+        let image_rect = Rect::from_center_size(rect.center() + self.pan, image_size * scale);
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, background);

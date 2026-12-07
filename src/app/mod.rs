@@ -30,7 +30,7 @@ mod viewport;
 
 use std::path::PathBuf;
 
-use egui::TextureHandle;
+use assets::DisplayTexture;
 use history::History;
 use overlay::WorldView;
 
@@ -88,7 +88,7 @@ pub enum Action {
 }
 
 pub struct HomoKuzelApp {
-    logo: Option<TextureHandle>,
+    logo: Option<DisplayTexture>,
     tabs: Vec<ImageTab>,
     next_tab_id: usize,
     active: ActiveTab,
@@ -219,10 +219,10 @@ impl HomoKuzelApp {
     /// guarded entry point.
     fn perform(&mut self, ctx: &egui::Context, action: Action) {
         match action {
-            Action::OpenImage => self.open_image_dialog(ctx),
+            Action::OpenImage => self.open_image_dialog(),
             Action::OpenFile(path) => self.open_path(ctx, &path),
-            Action::OpenImages(paths) => self.open_images(ctx, &paths),
-            Action::AddImageTab => self.add_image_tab_dialog(ctx),
+            Action::OpenImages(paths) => self.open_images(&paths),
+            Action::AddImageTab => self.add_image_tab_dialog(),
             Action::CloseTab(i) => self.close_tab(i),
             Action::Select(tab) => self.select(tab),
             Action::SaveProject => self.save_project(),

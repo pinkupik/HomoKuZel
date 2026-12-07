@@ -1,8 +1,9 @@
 //! Panels of a photo tab: the clickable photo, the point-entry dialog, the
 //! points table and the live birdseye preview.
 
-use egui::{Align2, DragValue, FontId, Id, Pos2, RichText, TextureHandle, Vec2};
+use egui::{Align2, DragValue, FontId, Id, Pos2, RichText, Vec2};
 
+use super::assets::DisplayTexture;
 use super::image_tab::{ImageTab, PendingPoint};
 use super::map_preview::PanWith;
 use super::overlay;
@@ -47,7 +48,7 @@ const QUICK_START_WIDTH: f32 = 440.0;
 
 /// Left panel: the photo with its reference-point markers, or a start
 /// screen when no image is loaded.
-pub fn photo_panel(ui: &mut egui::Ui, tab: &mut ImageTab, logo: Option<&TextureHandle>) -> Option<Action> {
+pub fn photo_panel(ui: &mut egui::Ui, tab: &mut ImageTab, logo: Option<&DisplayTexture>) -> Option<Action> {
     ui.horizontal(|ui| {
         ui.label("Left click: add point · Drag marker: move · Right click marker: delete · Scroll: zoom");
         if ui.button("Fit").clicked() {
@@ -55,17 +56,17 @@ pub fn photo_panel(ui: &mut egui::Ui, tab: &mut ImageTab, logo: Option<&TextureH
         }
     });
 
-    let Some(image) = &tab.image else {
+    let Some(image) = &mut tab.image else {
         return start_screen(ui, logo);
     };
-    let frame = tab.photo_view.show(ui, &image.texture, theme::PHOTO_BACKGROUND);
+    let frame = tab.photo_view.show(ui, image.texture(ui.ctx()), theme::PHOTO_BACKGROUND);
     draw_markers(ui, tab, &frame);
     draw_photo_cursor_readout(ui, tab, &frame);
     handle_photo_input(tab, &frame);
     None
 }
 
-fn start_screen(ui: &mut egui::Ui, logo: Option<&TextureHandle>) -> Option<Action> {
+fn start_screen(ui: &mut egui::Ui, logo: Option<&DisplayTexture>) -> Option<Action> {
     let mut action = None;
     ui.vertical_centered(|ui| {
         ui.add_space(20.0);
@@ -105,7 +106,7 @@ fn marker_color(tab: &ImageTab, index: usize) -> egui::Color32 {
 fn draw_markers(ui: &egui::Ui, tab: &ImageTab, frame: &ViewFrame) {
     let painter = ui.painter_at(frame.rect);
     for (i, p) in tab.points.iter().enumerate() {
-        let center = frame.texture_to_screen((p.pixel_u, p.pixel_v));
+        let center = frame.image_to_screen((p.pixel_u, p.pixel_v));
         let color = marker_color(tab, i);
         painter.circle_stroke(center, MARKER_RADIUS, (MARKER_STROKE, color));
         painter.circle_filled(center, MARKER_DOT_RADIUS, color);
@@ -122,7 +123,7 @@ fn draw_markers(ui: &egui::Ui, tab: &ImageTab, frame: &ViewFrame) {
 /// Shows the world position under the cursor once the photo is calibrated.
 fn draw_photo_cursor_readout(ui: &egui::Ui, tab: &ImageTab, frame: &ViewFrame) {
     let Some(pos) = frame.response.hover_pos() else { return };
-    if let Some(world) = tab.pixel_to_world(frame.screen_to_texture(pos)) {
+    if let Some(world) = tab.pixel_to_world(frame.screen_to_image(pos)) {
         overlay::draw_cursor_readout(&ui.painter_at(frame.rect), frame.rect, world);
     }
 }
@@ -132,7 +133,7 @@ fn marker_at(tab: &ImageTab, frame: &ViewFrame, pos: Pos2) -> Option<usize> {
     tab.points
         .iter()
         .enumerate()
-        .map(|(i, p)| (i, frame.texture_to_screen((p.pixel_u, p.pixel_v)).distance(pos)))
+        .map(|(i, p)| (i, frame.image_to_screen((p.pixel_u, p.pixel_v)).distance(pos)))
         .filter(|&(_, d)| d <= MARKER_PICK_RADIUS)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
@@ -148,13 +149,13 @@ fn handle_photo_input(tab: &mut ImageTab, frame: &ViewFrame) {
         let press_origin = response.ctx.input(|i| i.pointer.press_origin());
         if let Some(origin) = press_origin {
             if let Some(index) = marker_at(tab, frame, origin) {
-                tab.begin_marker_drag(index, frame.screen_to_texture(origin));
+                tab.begin_marker_drag(index, frame.screen_to_image(origin));
             }
         }
     }
     if response.dragged() {
         match (tab.dragging, pointer) {
-            (Some(_), Some(pos)) => tab.drag_marker_to(frame.screen_to_texture(pos)),
+            (Some(_), Some(pos)) => tab.drag_marker_to(frame.screen_to_image(pos)),
             (None, _) => tab.photo_view.pan_by(response.drag_delta()),
             (Some(_), None) => {}
         }
@@ -166,7 +167,7 @@ fn handle_photo_input(tab: &mut ImageTab, frame: &ViewFrame) {
     let Some(pos) = pointer else { return };
     let hit = marker_at(tab, frame, pos);
     if response.clicked() && hit.is_none() && frame.image_rect.contains(pos) {
-        tab.pending = Some(PendingPoint::new(frame.screen_to_texture(pos)));
+        tab.pending = Some(PendingPoint::new(frame.screen_to_image(pos)));
     }
     if response.secondary_clicked() {
         if let Some(i) = hit {
