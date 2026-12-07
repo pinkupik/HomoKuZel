@@ -4,16 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use image::RgbaImage;
 
-use crate::calibration::{self, Calibration};
+use crate::calibration;
 use crate::georef;
 use crate::photo;
 use crate::progress::Progress;
 use crate::project::{self, ImageTabRecord, Project};
 use crate::track::{self, ConeKind, TrackLayout};
 use crate::updater::Updater;
-use crate::warp::{self, MapLayer, RenderParams};
+use crate::warp::MapLayer;
 
 const EXPORT_COMMAND: &str = "export";
 const EXPORT_TRACK_COMMAND: &str = "export-track";
@@ -136,24 +135,17 @@ pub fn run_update() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A tab whose image loaded and whose points produced a valid homography.
-struct CalibratedTab<'a> {
-    record: &'a ImageTabRecord,
-    image: RgbaImage,
-    calibration: Calibration,
-}
-
 pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow::Result<()> {
     let project = Project::load(project_file).with_context(|| format!("loading project {}", project_file.display()))?;
     if project.tabs.is_empty() {
         anyhow::bail!("Project has no image tabs");
     }
 
-    let tabs: Vec<CalibratedTab> = project
+    let layers: Vec<MapLayer> = project
         .tabs
         .iter()
-        .filter_map(|record| match calibrate_tab(project_file, record, project.settings.max_range_m) {
-            Ok(tab) => Some(tab),
+        .filter_map(|record| match calibrated_layer(project_file, record, project.settings.max_range_m) {
+            Ok(layer) => Some(layer),
             Err(e) => {
                 eprintln!("Skipping tab '{}': {e:#}", record.name);
                 None
@@ -161,42 +153,26 @@ pub fn run_export(project_file: &Path, output: &Path, with_grid: bool) -> anyhow
         })
         .collect();
 
-    let layers: Vec<MapLayer> = tabs
-        .into_iter()
-        .map(|t| MapLayer {
-            src: Arc::new(t.image),
-            calibration: t.calibration,
-            adjustment: t.record.adjustment.clone(),
-        })
-        .collect();
-
-    let params = RenderParams::new(&project.settings, warp::EXPORT_MAX_CANVAS_DIM);
-    let mut map = warp::render_map(&layers, &params, &Progress::new())?
+    let canvas = georef::export_map(&layers, &project.settings, with_grid, output, &Progress::new())??
         .context("No enabled, calibrated layers to export (each needs an image and >= 4 points)")?;
-    if with_grid {
-        warp::draw_grid_overlay(&mut map.image, &map.canvas);
-    }
-    georef::save_georeferenced_png(&map, output)?;
-    if let Some(note) = georef::resolution_note(&map.canvas, project.settings.pixels_per_meter) {
+    if let Some(note) = georef::resolution_note(&canvas, project.settings.pixels_per_meter) {
         eprintln!("Warning: {note}");
     }
 
     println!(
         "Wrote {} ({}x{} px @ {:.2} px/m) from {} layers, with .pgw and .georef.json sidecars",
         output.display(),
-        map.canvas.width,
-        map.canvas.height,
-        map.canvas.pixels_per_meter,
+        canvas.width,
+        canvas.height,
+        canvas.pixels_per_meter,
         layers.iter().filter(|l| l.adjustment.enabled).count(),
     );
     Ok(())
 }
 
-fn calibrate_tab<'a>(
-    project_file: &Path,
-    record: &'a ImageTabRecord,
-    max_range_m: f64,
-) -> anyhow::Result<CalibratedTab<'a>> {
+/// A tab as a map layer, if its image loads and its points produce a valid
+/// homography.
+fn calibrated_layer(project_file: &Path, record: &ImageTabRecord, max_range_m: f64) -> anyhow::Result<MapLayer> {
     let stored_path = record.image_path.as_deref().context("tab has no image")?;
     let path = project::resolve_image_path(project_file, stored_path);
     let photo::Photo { pixels: image, orientation } =
@@ -204,7 +180,7 @@ fn calibrate_tab<'a>(
     let upright = photo::upright_points(&record.points, record.pixel_frame, orientation, image.dimensions());
     let points = upright.as_deref().unwrap_or(&record.points);
     let calibration = calibration::calibrate(points, image.dimensions(), max_range_m)?;
-    Ok(CalibratedTab { record, image, calibration })
+    Ok(MapLayer { src: Arc::new(image), calibration, adjustment: record.adjustment.clone() })
 }
 
 #[cfg(test)]

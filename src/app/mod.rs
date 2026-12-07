@@ -24,6 +24,8 @@ mod session;
 mod shortcuts;
 mod status;
 mod task;
+#[cfg(test)]
+mod test_support;
 mod theme;
 mod toolbar;
 mod track_editor;
@@ -250,7 +252,7 @@ impl HomoKuzelApp {
             Action::SaveProject => self.save_project(),
             Action::SaveProjectAs => self.save_project_as(),
             Action::LoadProject => self.load_project_dialog(ctx),
-            Action::Export => self.export_dialog(),
+            Action::Export => self.export_dialog(ctx),
             Action::SettingsChanged => {
                 self.tabs.iter_mut().for_each(|t| t.dirty = true);
                 self.merged.dirty = true;

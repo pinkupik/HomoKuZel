@@ -89,10 +89,15 @@ impl MergedMap {
     }
 }
 
+/// Every calibrated tab as a merge layer (disabled ones included: the
+/// renderer skips them).
+pub fn layers(tabs: &[ImageTab]) -> Vec<MapLayer> {
+    tabs.iter().filter_map(ImageTab::map_layer).collect()
+}
+
 /// Composites every enabled, calibrated tab.
 pub fn render_layers(tabs: &[ImageTab], settings: &RenderSettings, max_canvas_dim: u32) -> Option<RenderedMap> {
-    let layers: Vec<MapLayer> = tabs.iter().filter_map(ImageTab::map_layer).collect();
-    warp::render_map(&layers, &RenderParams::new(settings, max_canvas_dim), &Progress::new()).ok()?
+    warp::render_map(&layers(tabs), &RenderParams::new(settings, max_canvas_dim), &Progress::new()).ok()?
 }
 
 pub fn enabled_calibrated_count(tabs: &[ImageTab]) -> usize {

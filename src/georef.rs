@@ -11,10 +11,14 @@ use anyhow::Context as _;
 use serde::Serialize;
 
 use crate::geometry::CanvasTransform;
-use crate::warp::RenderedMap;
+use crate::progress::{Cancelled, Progress};
+use crate::project::RenderSettings;
+use crate::warp::{self, MapLayer, RenderParams, RenderedMap};
 
 const WORLD_FILE_EXTENSION: &str = "pgw";
 const JSON_SUFFIX: &str = "georef.json";
+/// Progress stage while the PNG is encoded and written (not countable).
+const WRITE_STAGE: &str = "Writing PNG";
 const AXES_DESCRIPTION: &str = "metres; +x right (east of image), +y up (north of image); pixel rows go down";
 
 #[derive(Debug, Serialize)]
@@ -71,9 +75,30 @@ pub fn write_sidecars(image: &Path, canvas: &CanvasTransform) -> anyhow::Result<
     std::fs::write(&json_path, json).with_context(|| format!("writing {}", json_path.display()))
 }
 
+/// Renders the enabled `layers` at export resolution, optionally with the
+/// metric grid baked in, and saves them as a georeferenced PNG: the export of
+/// the GUI and the CLI alike. Returns the canvas actually used, or `None`
+/// without enabled layers. Once `progress` is cancelled it stops with
+/// `Err(Cancelled)`; that is only possible before anything is written.
+pub fn export_map(
+    layers: &[MapLayer],
+    settings: &RenderSettings,
+    with_grid: bool,
+    path: &Path,
+    progress: &Progress,
+) -> Result<anyhow::Result<Option<CanvasTransform>>, Cancelled> {
+    let params = RenderParams::new(settings, warp::EXPORT_MAX_CANVAS_DIM);
+    let Some(mut map) = warp::render_map(layers, &params, progress)? else { return Ok(Ok(None)) };
+    if with_grid {
+        warp::draw_grid_overlay(&mut map.image, &map.canvas);
+    }
+    progress.begin(WRITE_STAGE, 0);
+    Ok(save_georeferenced_png(&map, path).map(|()| Some(map.canvas)))
+}
+
 /// Saves a rendered map as PNG (whatever the file name says) plus both
 /// georeference sidecars.
-pub fn save_georeferenced_png(map: &RenderedMap, path: &Path) -> anyhow::Result<()> {
+fn save_georeferenced_png(map: &RenderedMap, path: &Path) -> anyhow::Result<()> {
     map.image.save_with_format(path, image::ImageFormat::Png).with_context(|| format!("writing {}", path.display()))?;
     write_sidecars(path, &map.canvas)
 }

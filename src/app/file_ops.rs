@@ -8,12 +8,15 @@ use anyhow::Context as _;
 use super::image_tab::ImageTab;
 use super::merge_view::{self, MergeMode, MergedMap};
 use super::status::Status;
+use super::task::Task;
 use super::{dialogs, Action, ActiveTab, HomoKuzelApp, FIRST_TAB_ID};
 use crate::geometry::CanvasTransform;
 use crate::georef;
 use crate::project::{self, JsonDocument, Project};
 use crate::track::{self, TrackLayout};
-use crate::warp;
+use crate::warp::MapLayer;
+
+const EXPORT_TASK: &str = "Export";
 
 impl HomoKuzelApp {
     /// Directory to start file dialogs in: the active photo's folder, then
@@ -268,22 +271,18 @@ impl HomoKuzelApp {
 
     // ----- Export -----------------------------------------------------------
 
-    /// Renders and saves the visible map with georeference sidecars;
-    /// returns the canvas actually used.
-    fn export(&self, path: &Path) -> anyhow::Result<CanvasTransform> {
-        let mut map = match self.active {
-            ActiveTab::Image(i) => self.tabs[i].render(&self.settings, warp::EXPORT_MAX_CANVAS_DIM),
-            ActiveTab::Merge => merge_view::render_layers(&self.tabs, &self.settings, warp::EXPORT_MAX_CANVAS_DIM),
+    /// The layers of the visible map: the tab's photo alone, or every
+    /// enabled, calibrated layer of the merged map.
+    fn visible_layers(&self) -> Vec<MapLayer> {
+        match self.active {
+            ActiveTab::Image(i) => self.tabs[i].birdseye_layer().into_iter().collect(),
+            ActiveTab::Merge => merge_view::layers(&self.tabs),
         }
-        .context("nothing calibrated to export")?;
-        if self.prefs.export_with_grid {
-            warp::draw_grid_overlay(&mut map.image, &map.canvas);
-        }
-        georef::save_georeferenced_png(&map, path)?;
-        Ok(map.canvas)
     }
 
-    pub(super) fn export_dialog(&mut self) {
+    /// Asks where to, then renders and saves the visible map with
+    /// georeference sidecars in the background.
+    pub(super) fn export_dialog(&mut self, ctx: &egui::Context) {
         if !self.can_export() {
             self.status = Status::error("Nothing calibrated to export yet.");
             return;
@@ -294,29 +293,59 @@ impl HomoKuzelApp {
         };
         let Some(path) = dialogs::save_png(title, self.start_dir().as_deref(), default_name) else { return };
         self.prefs.remember_file(&path);
-        self.status = match self.export(&path) {
-            Ok(canvas) => {
+        self.start_export(ctx, path);
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let layers = self.visible_layers();
+        let settings = self.settings;
+        let with_grid = self.prefs.export_with_grid;
+        self.status = Status::info(format!("Exporting {}…", dialogs::display_name(&path)));
+        let request = ExportRequest { path: path.clone(), requested_ppm: settings.pixels_per_meter };
+        let work = move |progress: &_| georef::export_map(&layers, &settings, with_grid, &path, progress);
+        self.start_task(Task::spawn(ctx, EXPORT_TASK, request, work, Self::finish_export));
+    }
+
+    fn finish_export(
+        &mut self,
+        _ctx: &egui::Context,
+        request: ExportRequest,
+        result: anyhow::Result<Option<CanvasTransform>>,
+    ) {
+        self.status = match result {
+            Ok(Some(canvas)) => {
                 let summary = format!(
                     "Exported {} ({}x{} px @ {:.2} px/m) with georeference (.pgw, .georef.json)",
-                    dialogs::display_name(&path),
+                    dialogs::display_name(&request.path),
                     canvas.width,
                     canvas.height,
                     canvas.pixels_per_meter
                 );
-                match georef::resolution_note(&canvas, self.settings.pixels_per_meter) {
+                match georef::resolution_note(&canvas, request.requested_ppm) {
                     Some(note) => Status::warning(format!("{summary}; {note}")),
                     None => Status::success(summary),
                 }
             }
+            // The layers were disabled or recalibrated since the dialog opened.
+            Ok(None) => Status::error("Export failed: nothing calibrated to export"),
             Err(e) => Status::error(format!("Export failed: {e:#}")),
         };
     }
+}
+
+/// What a finished export reports on.
+struct ExportRequest {
+    path: PathBuf,
+    /// The resolution asked for; the canvas cap may have lowered it.
+    requested_ppm: f64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::preferences::Preferences;
+    use crate::app::status::StatusKind;
+    use crate::app::test_support::app_with_calibrated_tabs;
 
     fn app() -> HomoKuzelApp {
         HomoKuzelApp::with_preferences(&egui::Context::default(), Preferences::default())
@@ -345,6 +374,23 @@ mod tests {
         app.open_images(&ctx, &[photo("d.png")]);
         assert_eq!(tab_names(&app), ["a.png", "b.png", "c.png", "d.png"], "existing photos are kept");
         assert_eq!(app.active, ActiveTab::Image(3));
+    }
+
+    #[test]
+    fn export_runs_in_the_background_and_writes_the_georeferenced_map() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_calibrated_tabs(2);
+        app.select(ActiveTab::Merge);
+        let dir = std::env::temp_dir().join(format!("homokuzel_export_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("merged.png");
+
+        app.start_export(&ctx, path.clone());
+        assert!(app.is_busy());
+        app.finish_task(&ctx);
+        assert_eq!(app.status.kind, StatusKind::Success, "{}", app.status.text);
+        assert!(path.exists() && path.with_extension("pgw").exists());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
