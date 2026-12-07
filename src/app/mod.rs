@@ -245,7 +245,7 @@ impl HomoKuzelApp {
         match action {
             Action::OpenImage => self.open_image_dialog(ctx),
             Action::OpenFile(path) => self.open_path(ctx, &path),
-            Action::OpenImages(paths) => self.open_images(ctx, &paths),
+            Action::OpenImages(paths) => self.open_images(ctx, paths),
             Action::AddImageTab => self.add_image_tab_dialog(ctx),
             Action::CloseTab(i) => self.close_tab(i),
             Action::Select(tab) => self.select(tab),

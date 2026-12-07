@@ -4,19 +4,71 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
+use rayon::prelude::*;
 
-use super::image_tab::ImageTab;
+use super::image_tab::{self, ImageTab, PhotoLoad};
 use super::merge_view::{self, MergeMode, MergedMap};
 use super::status::Status;
 use super::task::Task;
 use super::{dialogs, Action, ActiveTab, HomoKuzelApp, FIRST_TAB_ID};
 use crate::geometry::CanvasTransform;
 use crate::georef;
+use crate::progress::{Cancelled, Progress};
 use crate::project::{self, JsonDocument, Project};
 use crate::track::{self, TrackLayout};
 use crate::warp::MapLayer;
 
 const EXPORT_TASK: &str = "Export";
+const OPEN_PHOTOS_TASK: &str = "Opening photos";
+const LOAD_PROJECT_TASK: &str = "Loading project";
+/// Progress stage while photos are decoded, one unit per photo.
+const DECODE_STAGE: &str = "Decoding photos";
+
+/// Where newly opened photos go.
+#[derive(Debug, Clone, Copy)]
+enum PhotoDestination {
+    /// Replaces the photo of the tab with this id, if it still exists.
+    Tab(usize),
+    /// The active tab if it is empty, otherwise new tabs.
+    FreeTabs,
+}
+
+/// A project read from disk with its photos decoded, ready to replace the
+/// session.
+pub(super) struct LoadedProject {
+    project: Project,
+    /// Per tab: its photo, if it has one.
+    photos: Vec<Option<PhotoLoad>>,
+}
+
+impl LoadedProject {
+    /// Reads `path` and decodes the photos it refers to: the slow part of
+    /// loading a project, done on a worker thread.
+    pub(super) fn read(path: &Path, progress: &Progress) -> Result<anyhow::Result<Self>, Cancelled> {
+        let project = match Project::load(path).with_context(|| format!("reading {}", path.display())) {
+            Ok(project) => project,
+            Err(e) => return Ok(Err(e)),
+        };
+        let paths = project.tabs.iter().map(|record| image_tab::record_photo_path(record, path)).collect();
+        let photos = load_photos(paths, progress)?;
+        Ok(Ok(Self { project, photos }))
+    }
+}
+
+/// Decodes the given photos in parallel, one progress unit each; `None`s
+/// (tabs without a photo) stay `None`.
+fn load_photos(paths: Vec<Option<PathBuf>>, progress: &Progress) -> Result<Vec<Option<PhotoLoad>>, Cancelled> {
+    progress.begin(DECODE_STAGE, paths.iter().flatten().count() as u64);
+    paths
+        .into_par_iter()
+        .map(|path| {
+            progress.check()?;
+            let load = path.map(PhotoLoad::run);
+            progress.advance();
+            Ok(load)
+        })
+        .collect()
+}
 
 impl HomoKuzelApp {
     /// Directory to start file dialogs in: the active photo's folder, then
@@ -39,82 +91,94 @@ impl HomoKuzelApp {
     pub(super) fn open_path(&mut self, ctx: &egui::Context, path: &Path) {
         if dialogs::is_project_file(path) {
             match project::classify_json(path) {
-                Ok(JsonDocument::Project) => self.load_project_reporting(ctx, path),
+                Ok(JsonDocument::Project) => self.start_loading_project(ctx, path.to_path_buf()),
                 Ok(JsonDocument::TrackMap) => self.import_track_from(path),
                 Err(e) => self.status = Status::error(format!("Cannot open: {e:#}")),
             }
         } else if dialogs::is_image_file(path) {
-            self.open_images(ctx, &[path.to_path_buf()]);
+            self.open_images(ctx, vec![path.to_path_buf()]);
         } else {
             self.status = Status::error(format!("Unsupported file: {}", dialogs::display_name(path)));
         }
     }
 
-    /// Opens each photo in a tab of its own and shows the first one opened.
-    pub(super) fn open_images(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+    /// Opens each photo in a tab of its own (the active one if it is empty).
+    pub(super) fn open_images(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.start_opening_photos(ctx, paths, PhotoDestination::FreeTabs);
+    }
+
+    /// Decodes photos in the background; they are put into tabs once all
+    /// are done.
+    fn start_opening_photos(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, destination: PhotoDestination) {
+        let work = move |progress: &_| {
+            let loads = load_photos(paths.into_iter().map(Some).collect(), progress)?;
+            Ok(loads.into_iter().flatten().collect())
+        };
+        self.start_task(Task::spawn(ctx, OPEN_PHOTOS_TASK, destination, work, Self::finish_opening_photos));
+    }
+
+    /// Puts every photo that loaded into a tab, shows the first one and
+    /// reports the others. No tab is created for a photo that failed.
+    fn finish_opening_photos(&mut self, ctx: &egui::Context, destination: PhotoDestination, loads: Vec<PhotoLoad>) {
+        let requested = loads.len();
         let mut first_opened = None;
         let mut failures = Vec::new();
-        for path in paths {
-            match self.open_image_in_free_tab(ctx, path) {
-                Ok(index) => first_opened = first_opened.or(Some(index)),
-                Err(failure) => failures.push(failure),
+        for PhotoLoad { path, decoded } in loads {
+            match decoded {
+                Ok(decoded) => {
+                    let index = self.tab_for_photo(destination);
+                    self.tabs[index].open_image(ctx, &path, decoded);
+                    self.prefs.remember_file(&path);
+                    self.merged.dirty = true;
+                    first_opened = first_opened.or(Some(index));
+                }
+                Err(e) => failures.push(format!("Failed to load {}: {e}", path.display())),
             }
         }
         // Selecting shows the tab's own status ("Loaded ...").
         if let Some(index) = first_opened {
             self.select(ActiveTab::Image(index));
         }
-        let opened = paths.len() - failures.len();
+        let opened = requested - failures.len();
         if !failures.is_empty() {
             let failures = failures.join("; ");
             self.status = match opened {
                 0 => Status::error(failures),
-                _ => Status::warning(format!("Opened {opened} of {} photos. {failures}", paths.len())),
+                _ => Status::warning(format!("Opened {opened} of {requested} photos. {failures}")),
             };
         } else if opened > 1 {
             self.status = Status::success(format!("Opened {opened} photos."));
         }
     }
 
-    /// Opens a photo in the active tab if that is empty, otherwise in a new
-    /// tab (none is left behind on failure). Returns the tab's index.
-    fn open_image_in_free_tab(&mut self, ctx: &egui::Context, path: &Path) -> Result<usize, String> {
-        let (index, is_new) = match self.active {
-            ActiveTab::Image(i) if !self.tabs[i].has_image() && self.tabs[i].points.is_empty() => (i, false),
-            _ => (self.push_tab(), true),
-        };
-        let result = self.open_image_in(ctx, index, path);
-        if result.is_err() && is_new {
-            self.close_tab(index);
+    /// The index of the tab a newly opened photo goes into: the destination
+    /// tab if it still exists, else the active tab if it is empty, else a new one.
+    fn tab_for_photo(&mut self, destination: PhotoDestination) -> usize {
+        if let PhotoDestination::Tab(id) = destination {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                return index;
+            }
         }
-        result.map(|()| index)
+        match self.active {
+            ActiveTab::Image(i) if !self.tabs[i].has_image() && self.tabs[i].points.is_empty() => i,
+            _ => self.push_tab(),
+        }
     }
 
-    /// Replaces the photo of tab `index` and selects that tab.
-    fn open_image_in(&mut self, ctx: &egui::Context, index: usize, path: &Path) -> Result<(), String> {
-        self.tabs[index].open_image(ctx, path).map_err(|e| format!("Failed to load {}: {e}", path.display()))?;
-        self.prefs.remember_file(path);
-        self.merged.dirty = true;
-        self.select(ActiveTab::Image(index));
-        Ok(())
-    }
-
+    /// Replaces the active tab's photo (on the merged map: opens one in a free tab).
     pub(super) fn open_image_dialog(&mut self, ctx: &egui::Context) {
         let Some(path) = dialogs::pick_image(self.start_dir().as_deref()) else { return };
-        match self.active {
-            ActiveTab::Image(i) => {
-                if let Err(failure) = self.open_image_in(ctx, i, &path) {
-                    self.status = Status::error(failure);
-                }
-            }
-            ActiveTab::Merge => self.open_images(ctx, &[path]),
-        }
+        let destination = match self.active {
+            ActiveTab::Image(i) => PhotoDestination::Tab(self.tabs[i].id),
+            ActiveTab::Merge => PhotoDestination::FreeTabs,
+        };
+        self.start_opening_photos(ctx, vec![path], destination);
     }
 
     /// Opens the picked photos; cancelling the picker adds nothing.
     pub(super) fn add_image_tab_dialog(&mut self, ctx: &egui::Context) {
         if let Some(paths) = dialogs::pick_images(self.start_dir().as_deref()) {
-            self.open_images(ctx, &paths);
+            self.open_images(ctx, paths);
         }
     }
 
@@ -164,21 +228,42 @@ impl HomoKuzelApp {
 
     pub(super) fn load_project_dialog(&mut self, ctx: &egui::Context) {
         if let Some(path) = dialogs::pick_project(self.start_dir().as_deref()) {
-            self.load_project_reporting(ctx, &path);
+            self.start_loading_project(ctx, path);
         }
     }
 
-    /// Replaces the session with a saved project. Returns one warning per tab
-    /// whose image could not be loaded.
-    pub(super) fn load_project(&mut self, ctx: &egui::Context, path: &Path) -> anyhow::Result<Vec<String>> {
-        let project = Project::load(path).with_context(|| format!("reading {}", path.display()))?;
+    /// Reads the project and decodes its photos in the background; the
+    /// session is replaced once that is done.
+    fn start_loading_project(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.status = Status::info(format!("Loading project {}…", dialogs::display_name(&path)));
+        let file = path.clone();
+        let work = move |progress: &_| LoadedProject::read(&file, progress);
+        self.start_task(Task::spawn(ctx, LOAD_PROJECT_TASK, path, work, Self::finish_loading_project));
+    }
 
+    fn finish_loading_project(&mut self, ctx: &egui::Context, path: PathBuf, loaded: anyhow::Result<LoadedProject>) {
+        self.status = match loaded.map(|loaded| self.apply_project(ctx, &path, loaded)) {
+            Ok(warnings) if warnings.is_empty() => Status::success(format!(
+                "Loaded project {} with {} image tabs.",
+                dialogs::display_name(&path),
+                self.tabs.len()
+            )),
+            Ok(warnings) => Status::warning(format!("Loaded project with missing images: {}", warnings.join("; "))),
+            Err(e) => Status::error(format!("Load failed: {e:#}")),
+        };
+    }
+
+    /// Replaces the session with a loaded project. Returns one warning per
+    /// tab whose image could not be loaded, and per part of the track that
+    /// had to be dropped.
+    pub(super) fn apply_project(&mut self, ctx: &egui::Context, path: &Path, loaded: LoadedProject) -> Vec<String> {
+        let LoadedProject { project, photos } = loaded;
         let mut warnings = Vec::new();
         self.tabs.clear();
         self.next_tab_id = FIRST_TAB_ID;
-        for record in project.tabs {
+        for (record, photo) in project.tabs.into_iter().zip(photos) {
             let name = record.name.clone();
-            let (tab, error) = ImageTab::from_record(ctx, self.next_tab_id, record, path);
+            let (tab, error) = ImageTab::from_record(ctx, self.next_tab_id, record, photo);
             if let Some(e) = error {
                 warnings.push(format!("{name}: {e}"));
             }
@@ -211,19 +296,7 @@ impl HomoKuzelApp {
         // Whatever was pending or undoable referred to the previous session.
         self.confirmation = None;
         self.reset_alignment_history();
-        Ok(warnings)
-    }
-
-    fn load_project_reporting(&mut self, ctx: &egui::Context, path: &Path) {
-        self.status = match self.load_project(ctx, path) {
-            Ok(warnings) if warnings.is_empty() => Status::success(format!(
-                "Loaded project {} with {} image tabs.",
-                dialogs::display_name(path),
-                self.tabs.len()
-            )),
-            Ok(warnings) => Status::warning(format!("Loaded project with missing images: {}", warnings.join("; "))),
-            Err(e) => Status::error(format!("Load failed: {e:#}")),
-        };
+        warnings
     }
 
     // ----- Track map ----------------------------------------------------------
@@ -359,6 +432,11 @@ mod tests {
         path
     }
 
+    fn open_and_wait(ctx: &egui::Context, app: &mut HomoKuzelApp, paths: Vec<PathBuf>) {
+        app.open_images(ctx, paths);
+        app.finish_task(ctx);
+    }
+
     fn tab_names(app: &HomoKuzelApp) -> Vec<&str> {
         app.tabs.iter().map(|t| t.name.as_str()).collect()
     }
@@ -367,11 +445,11 @@ mod tests {
     fn several_photos_open_in_their_own_tabs_and_the_first_is_shown() {
         let ctx = egui::Context::default();
         let mut app = app();
-        app.open_images(&ctx, &[photo("a.png"), photo("b.png"), photo("c.png")]);
+        open_and_wait(&ctx, &mut app, vec![photo("a.png"), photo("b.png"), photo("c.png")]);
         assert_eq!(tab_names(&app), ["a.png", "b.png", "c.png"], "the empty first tab is used");
         assert_eq!(app.active, ActiveTab::Image(0));
 
-        app.open_images(&ctx, &[photo("d.png")]);
+        open_and_wait(&ctx, &mut app, vec![photo("d.png")]);
         assert_eq!(tab_names(&app), ["a.png", "b.png", "c.png", "d.png"], "existing photos are kept");
         assert_eq!(app.active, ActiveTab::Image(3));
     }
@@ -394,10 +472,42 @@ mod tests {
     }
 
     #[test]
+    fn a_project_loads_in_the_background_with_its_photos() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let photo = photo("project_photo.png");
+        let project = photo.with_file_name("loaded.json");
+        let json =
+            serde_json::json!({ "tabs": [ { "name": "with photo", "image_path": photo }, { "name": "no photo" } ] });
+        std::fs::write(&project, json.to_string()).unwrap();
+
+        app.request(&ctx, Action::OpenFile(project.clone()));
+        assert!(app.is_busy());
+        app.finish_task(&ctx);
+        assert_eq!(app.status.kind, StatusKind::Success, "{}", app.status.text);
+        assert_eq!(tab_names(&app), ["with photo", "no photo"]);
+        assert!(app.tabs[0].has_image());
+        assert_eq!(app.project_path.as_deref(), Some(project.as_path()));
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn a_photo_for_a_tab_closed_meanwhile_opens_in_a_free_tab() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.push_tab();
+        let closed = app.tabs[1].id;
+        app.start_opening_photos(&ctx, vec![photo("late.png")], PhotoDestination::Tab(closed));
+        app.close_tab(1);
+        app.finish_task(&ctx);
+        assert_eq!(tab_names(&app), ["late.png"], "the active, empty tab is used");
+    }
+
+    #[test]
     fn an_unreadable_photo_does_not_stop_the_others_or_leave_an_empty_tab() {
         let ctx = egui::Context::default();
         let mut app = app();
-        app.open_images(&ctx, &[photo("ok1.png"), PathBuf::from("missing.png"), photo("ok2.png")]);
+        open_and_wait(&ctx, &mut app, vec![photo("ok1.png"), PathBuf::from("missing.png"), photo("ok2.png")]);
         assert_eq!(tab_names(&app), ["ok1.png", "ok2.png"]);
         assert!(app.tabs.iter().all(ImageTab::has_image));
     }

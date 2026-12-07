@@ -134,7 +134,9 @@ impl HomoKuzelApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::file_ops::LoadedProject;
     use crate::app::preferences::Preferences;
+    use crate::progress::Progress;
 
     fn app() -> HomoKuzelApp {
         HomoKuzelApp::with_preferences(&egui::Context::default(), Preferences::default())
@@ -195,7 +197,8 @@ mod tests {
         let mut app = app();
         let file =
             temp_file("damaged.json", r#"{"tabs": [], "track": {"blue_cones": [[1, 2]], "start_line": [[0, 0]]}}"#);
-        let warnings = app.load_project(&ctx, &file).unwrap();
+        let loaded = LoadedProject::read(&file, &Progress::new()).unwrap().unwrap();
+        let warnings = app.apply_project(&ctx, &file, loaded);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(app.track.layout().count(crate::track::ConeKind::Blue), 1, "valid cones kept");
         assert!(app.is_modified(), "saving would change the file, so the user must be told");

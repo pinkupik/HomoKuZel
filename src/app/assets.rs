@@ -23,7 +23,13 @@ pub fn logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
 
 /// Uploads an RGBA image as a new texture.
 pub fn upload_rgba(ctx: &egui::Context, name: impl Into<String>, image: &RgbaImage) -> TextureHandle {
-    ctx.load_texture(name, color_image(image), TextureOptions::LINEAR)
+    upload(ctx, name, color_image(image))
+}
+
+/// Uploads an image already converted with [`color_image`] (which can be
+/// done on a worker thread) as a new texture.
+pub fn upload(ctx: &egui::Context, name: impl Into<String>, image: ColorImage) -> TextureHandle {
+    ctx.load_texture(name, image, TextureOptions::LINEAR)
 }
 
 /// Replaces a texture's contents (any size) without allocating a new texture.
@@ -31,7 +37,8 @@ pub fn replace_rgba(texture: &mut TextureHandle, image: &RgbaImage) {
     texture.set(color_image(image), TextureOptions::LINEAR);
 }
 
-fn color_image(image: &RgbaImage) -> ColorImage {
+/// An RGBA image in the form textures are made from.
+pub fn color_image(image: &RgbaImage) -> ColorImage {
     let size = [image.width() as usize, image.height() as usize];
     ColorImage::from_rgba_unmultiplied(size, image.as_raw())
 }
